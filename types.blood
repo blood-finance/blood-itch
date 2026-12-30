@@ -34,6 +34,17 @@ pub const LEN_TRADE_CROSS: u64 = 40
 pub const LEN_BROKEN_TRADE: u64 = 19
 pub const LEN_NOII: u64 = 50
 
+/// Exact NASDAQ TotalView-ITCH 5.0 auxiliary message wire lengths in bytes.
+pub const LEN_REG_SHO: u64 = 20
+pub const LEN_MARKET_PARTICIPANT_POSITION: u64 = 26
+pub const LEN_MWCB_DECLINE_LEVEL: u64 = 35
+pub const LEN_MWCB_STATUS: u64 = 12
+pub const LEN_IPO_QUOTING_PERIOD: u64 = 28
+pub const LEN_LULD_AUCTION_COLLAR: u64 = 35
+pub const LEN_OPERATIONAL_HALT: u64 = 21
+pub const LEN_RPII: u64 = 20
+pub const LEN_DIRECT_LISTING_CAPITAL_RAISE: u64 = 48
+
 /// Recoverable ITCH 5.0 message, field, and MoldUDP64 / stream framing errors.
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -141,22 +152,24 @@ pub fn Side.to_byte(side: Side) -> u8 {
     }
 }
 
-/// ITCH 5.0 Cross Type (`Q` Cross Trade and `I` NOII).
+/// ITCH 5.0 Cross Type (`Q` Cross Trade: `'O'`/`'C'`/`'H'`/`'I'`; `I` NOII: `'O'`/`'C'`/`'H'`/`'A'`).
 @derive(Copy, Eq, Hash, Show)
 pub enum CrossType {
     Opening
     Closing
     HaltIpo
     Intraday
+    ExtendedTradingClose
 }
 
-/// Parses an ITCH 5.0 `CrossType` discriminator byte (`'O'`, `'C'`, `'H'`, `'I'`).
+/// Parses an ITCH 5.0 `CrossType` discriminator byte (`'O'`, `'C'`, `'H'`, `'I'`, `'A'`).
 pub fn CrossType.from_byte(b: u8) -> CrossType fails { Error } {
     match b {
         'O' => CrossType.Opening
         'C' => CrossType.Closing
         'H' => CrossType.HaltIpo
         'I' => CrossType.Intraday
+        'A' => CrossType.ExtendedTradingClose
         _ => fail Error.InvalidCrossType
     }
 }
@@ -168,6 +181,7 @@ pub fn CrossType.to_byte(ct: CrossType) -> u8 {
         .Closing => 'C'
         .HaltIpo => 'H'
         .Intraday => 'I'
+        .ExtendedTradingClose => 'A'
     }
 }
 
@@ -178,15 +192,17 @@ pub enum ImbalanceDirection {
     Sell
     NoImbalance
     InsufficientOrders
+    Paused
 }
 
-/// Parses an ITCH 5.0 `ImbalanceDirection` discriminator byte (`'B'`, `'S'`, `'N'`, `'O'`).
+/// Parses an ITCH 5.0 `ImbalanceDirection` discriminator byte (`'B'`, `'S'`, `'N'`, `'O'`, `'P'`).
 pub fn ImbalanceDirection.from_byte(b: u8) -> ImbalanceDirection fails { Error } {
     match b {
         'B' => ImbalanceDirection.Buy
         'S' => ImbalanceDirection.Sell
         'N' => ImbalanceDirection.NoImbalance
         'O' => ImbalanceDirection.InsufficientOrders
+        'P' => ImbalanceDirection.Paused
         _ => fail Error.InvalidImbalanceDirection
     }
 }
@@ -198,6 +214,7 @@ pub fn ImbalanceDirection.to_byte(dir: ImbalanceDirection) -> u8 {
         .Sell => 'S'
         .NoImbalance => 'N'
         .InsufficientOrders => 'O'
+        .Paused => 'P'
     }
 }
 
@@ -362,7 +379,9 @@ pub struct Noii {
     pub price_variation_indicator: u8
 }
 
-/// Typed NASDAQ TotalView-ITCH 5.0 message union covering all 14 core feed message types.
+/// Typed NASDAQ TotalView-ITCH 5.0 message union covering all 14 core feed message types
+/// plus lossless length-validated `Unsupported` passthrough for the 9 auxiliary spec types
+/// (`Y`, `L`, `V`, `W`, `K`, `J`, `h`, `N`, `O`).
 @derive(Eq, Show)
 pub enum ItchMessage {
     SystemEvent(SystemEvent)
@@ -379,6 +398,7 @@ pub enum ItchMessage {
     TradeCross(TradeCross)
     BrokenTrade(BrokenTrade)
     Noii(Noii)
+    Unsupported { msg_type: u8, raw: Vec<u8> }
 }
 
 /// Decoded MoldUDP64 downstream packet containing a 10-byte ASCII session, 64-bit sequence

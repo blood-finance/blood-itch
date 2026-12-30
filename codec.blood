@@ -125,7 +125,37 @@ priv fn parse_printable(b: u8) -> bool fails { Error } {
     }
 }
 
-/// Returns the exact NASDAQ TotalView-ITCH 5.0 wire byte length for a supported message type.
+priv fn validate_trade_cross_type(ct: CrossType) -> CrossType fails { Error } {
+    if ct == CrossType.ExtendedTradingClose {
+        fail Error.InvalidCrossType
+    }
+    ct
+}
+
+priv fn validate_noii_cross_type(ct: CrossType) -> CrossType fails { Error } {
+    if ct == CrossType.Intraday {
+        fail Error.InvalidCrossType
+    }
+    ct
+}
+
+priv fn auxiliary_message_len(msg_type: u8) -> u64 fails { Error } {
+    match msg_type {
+        'Y' => LEN_REG_SHO
+        'L' => LEN_MARKET_PARTICIPANT_POSITION
+        'V' => LEN_MWCB_DECLINE_LEVEL
+        'W' => LEN_MWCB_STATUS
+        'K' => LEN_IPO_QUOTING_PERIOD
+        'J' => LEN_LULD_AUCTION_COLLAR
+        'h' => LEN_OPERATIONAL_HALT
+        'N' => LEN_RPII
+        'O' => LEN_DIRECT_LISTING_CAPITAL_RAISE
+        _ => fail Error.UnknownMessageType
+    }
+}
+
+/// Returns the exact NASDAQ TotalView-ITCH 5.0 wire byte length for a supported message type
+/// (14 typed core messages + 9 length-validated auxiliary feed messages).
 pub fn expected_message_len(msg_type: u8) -> u64 fails { Error } {
     match msg_type {
         'S' => LEN_SYSTEM_EVENT
@@ -142,7 +172,7 @@ pub fn expected_message_len(msg_type: u8) -> u64 fails { Error } {
         'Q' => LEN_TRADE_CROSS
         'B' => LEN_BROKEN_TRADE
         'I' => LEN_NOII
-        _ => fail Error.UnknownMessageType
+        _ => auxiliary_message_len(msg_type)?
     }
 }
 
@@ -163,6 +193,7 @@ pub fn message_wire_len(msg: ItchMessage) -> u64 {
         .TradeCross(_) => LEN_TRADE_CROSS
         .BrokenTrade(_) => LEN_BROKEN_TRADE
         .Noii(_) => LEN_NOII
+        .Unsupported { msg_type: _, raw } => raw.len()
     }
 }
 
@@ -337,7 +368,7 @@ pub fn parse_message(buf: [u8]) -> ItchMessage fails { Error } {
             let stock: str = read_fixed_ascii(buf, 19, 8)?
             let cross_price4: u32 = read_u32_be(buf, 27)
             let match_number: u64 = read_u64_be(buf, 31)
-            let cross_type: CrossType = CrossType.from_byte(buf[39])?
+            let cross_type: CrossType = validate_trade_cross_type(CrossType.from_byte(buf[39])?)?
             ItchMessage.TradeCross(TradeCross {
                 header,
                 shares,
@@ -351,7 +382,7 @@ pub fn parse_message(buf: [u8]) -> ItchMessage fails { Error } {
             let match_number: u64 = read_u64_be(buf, 11)
             ItchMessage.BrokenTrade(BrokenTrade { header, match_number })
         }
-        _ => {
+        'I' => {
             let paired_shares: u64 = read_u64_be(buf, 11)
             let imbalance_shares: u64 = read_u64_be(buf, 19)
             let imbalance_direction: ImbalanceDirection = ImbalanceDirection.from_byte(buf[27])?
@@ -359,7 +390,7 @@ pub fn parse_message(buf: [u8]) -> ItchMessage fails { Error } {
             let far_price4: u32 = read_u32_be(buf, 36)
             let near_price4: u32 = read_u32_be(buf, 40)
             let current_ref_price4: u32 = read_u32_be(buf, 44)
-            let cross_type: CrossType = CrossType.from_byte(buf[48])?
+            let cross_type: CrossType = validate_noii_cross_type(CrossType.from_byte(buf[48])?)?
             let price_variation_indicator: u8 = check_ascii_byte(buf[49])?
             ItchMessage.Noii(Noii {
                 header,
@@ -374,6 +405,7 @@ pub fn parse_message(buf: [u8]) -> ItchMessage fails { Error } {
                 price_variation_indicator,
             })
         }
+        _ => ItchMessage.Unsupported { msg_type, raw: buf.to_vec() }
     }
 }
 
@@ -468,18 +500,20 @@ pub fn encode_message_into(msg: ItchMessage, mut out: std.bytes.Bytes) fails { E
             write_u64_be(mut out, m.match_number)
         }
         .TradeCross(m) => {
+            let cross_type: CrossType = validate_trade_cross_type(m.cross_type)?
             write_header(mut out, 'Q', m.header)?
             write_u64_be(mut out, m.shares)
             write_fixed_ascii(mut out, m.stock, 8)?
             write_u32_be(mut out, m.cross_price4)
             write_u64_be(mut out, m.match_number)
-            out.push_byte(m.cross_type.to_byte())
+            out.push_byte(cross_type.to_byte())
         }
         .BrokenTrade(m) => {
             write_header(mut out, 'B', m.header)?
             write_u64_be(mut out, m.match_number)
         }
         .Noii(m) => {
+            let cross_type: CrossType = validate_noii_cross_type(m.cross_type)?
             write_header(mut out, 'I', m.header)?
             write_u64_be(mut out, m.paired_shares)
             write_u64_be(mut out, m.imbalance_shares)
@@ -488,8 +522,20 @@ pub fn encode_message_into(msg: ItchMessage, mut out: std.bytes.Bytes) fails { E
             write_u32_be(mut out, m.far_price4)
             write_u32_be(mut out, m.near_price4)
             write_u32_be(mut out, m.current_ref_price4)
-            out.push_byte(m.cross_type.to_byte())
+            out.push_byte(cross_type.to_byte())
             out.push_byte(check_ascii_byte(m.price_variation_indicator)?)
+        }
+        .Unsupported { msg_type, raw } => {
+            let expected_len: u64 = auxiliary_message_len(msg_type)?
+            if raw.len() != expected_len {
+                fail Error.InvalidLength
+            }
+            if raw[0] != msg_type {
+                fail Error.InvalidPacket
+            }
+            for i in 0..raw.len() {
+                out.push_byte(raw[i])
+            }
         }
     }
 }

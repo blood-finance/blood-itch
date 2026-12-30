@@ -1,6 +1,6 @@
 # `blood-itch`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements a strict **NASDAQ TotalView-ITCH 5.0** big-endian binary parser, canonical encoder, and **MoldUDP64** / 2-byte length-prefixed stream framer covering the 14 core order-book, trade, directory, and auction-imbalance message types. Not audited for production market-data ingestion or trading systems.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements a strict **NASDAQ TotalView-ITCH 5.0** big-endian binary parser, canonical encoder, and **MoldUDP64** / 2-byte length-prefixed stream framer covering all 14 typed core order-book, trade, directory, and auction-imbalance message types plus lossless length-validated passthrough (`ItchMessage.Unsupported`) for all 9 auxiliary ITCH 5.0 message types. Not audited for production market-data ingestion or trading systems.
 
 **`blood-itch`** is a zero-capability (`caps: []`), zero-float NASDAQ TotalView-ITCH 5.0 wire codec and MoldUDP64 packet framer written in [Blood](https://github.com/anomalyco/blood).
 
@@ -9,14 +9,14 @@
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floating-point arithmetic |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint findings (`{"lexicon": true}`) · **8/8** VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,071** cases, **62** corpus, **906** edges) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**52/52** killed, **0** survived, **0** unviable, **0** timeouts) |
-| **Native `-O3` Speed** | `decode_itch_100_msgs`: **1,277.5 ns** (~12.8 ns/msg, ~78.3M msgs/sec; **1.06x faster** than owned-`String` Rust, **41.9x faster** than Python; zero-copy `&str` Rust is 1.61x faster) — see [bench/compare](bench/compare/README.md) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint findings (`{"lexicon": true}`) · **10/10** VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,076** cases, **61** corpus, **1,119** edges) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**60/60** killed, **0** survived, **0** unviable, **0** timeouts) |
+| **Native `-O3` Speed** | `decode_itch_100_msgs`: **1,377.0 ns** (~13.8 ns/msg, ~72.6M msgs/sec; **1.02x** of owned-`String` Rust, **39.4x faster** than Python; zero-copy `&str` Rust is 1.74x faster) — see [bench/compare](bench/compare/README.md) |
 
 ## Supported NASDAQ TotalView-ITCH 5.0 Messages (`v0.1.0`)
 
-All 14 core ITCH 5.0 message types follow exact NASDAQ big-endian byte offsets, 48-bit unsigned nanosecond timestamps (`<= 0xFFFF_FFFF_FFFF`), and 4-decimal fixed-point integer `Price4` (`u32`, scale `10^-4`, zero floats):
+All 14 typed core ITCH 5.0 message types follow exact NASDAQ big-endian byte offsets, 48-bit unsigned nanosecond timestamps (`<= 0xFFFF_FFFF_FFFF`), and 4-decimal fixed-point integer `Price4` (`u32`, scale `10^-4`, zero floats):
 
 | Type | Message | Wire Size | Key Fields |
 | :---: | :--- | ---: | :--- |
@@ -33,13 +33,29 @@ All 14 core ITCH 5.0 message types follow exact NASDAQ big-endian byte offsets, 
 | `P` | Non-Cross Trade | `44 B` | `order_ref`, `side`, `shares`, `stock`, `price4`, `match_number` |
 | `Q` | Cross Trade | `40 B` | `shares: u64`, `stock`, `cross_price4`, `match_number`, `cross_type` (`O`/`C`/`H`/`I`) |
 | `B` | Broken Trade | `19 B` | `match_number` |
-| `I` | Net Order Imbalance (NOII) | `50 B` | `paired_shares`, `imbalance_shares`, `imbalance_direction` (`B`/`S`/`N`/`O`), `stock`, `far`/`near`/`ref` `price4`, `cross_type`, `price_variation_indicator` |
+| `I` | Net Order Imbalance (NOII) | `50 B` | `paired_shares`, `imbalance_shares`, `imbalance_direction` (`B`/`S`/`N`/`O`/`P`), `stock`, `far`/`near`/`ref` `price4`, `cross_type` (`O`/`C`/`H`/`A`), `price_variation_indicator` |
+
+### Length-Validated Auxiliary ITCH 5.0 Messages (`ItchMessage.Unsupported`)
+
+All 9 remaining NASDAQ TotalView-ITCH 5.0 auxiliary message types decode losslessly into `ItchMessage.Unsupported { msg_type: u8, raw: Vec<u8> }` with exact wire-length enforcement (rejecting wrong lengths with `Error.InvalidLength` and truly unknown message types with `Error.UnknownMessageType`), allowing real historical ITCH 5.0 feeds and MoldUDP64 packets to parse and roundtrip without dropping co-located order-book messages:
+
+| Type | Auxiliary Message | Wire Size |
+| :---: | :--- | ---: |
+| `Y` | Reg SHO Short Sale Price Test Restricted Indicator | `20 B` |
+| `L` | Market Participant Position | `26 B` |
+| `V` | MWCB Decline Level | `35 B` |
+| `W` | MWCB Status | `12 B` |
+| `K` | IPO Quoting Period Update | `28 B` |
+| `J` | LULD Auction Collar | `35 B` |
+| `h` | Operational Halt | `21 B` |
+| `N` | Retail Interest Message (RPII) | `20 B` |
+| `O` | Direct Listing with Capital Raise Price Discovery | `48 B` |
 
 ### Framing & Fail-Closed Validation
 
 - **MoldUDP64 (`frame.blood`):** `parse_moldudp64_packet`, `encode_moldudp64_packet`, `encode_moldudp64_end_of_session`, and `encode_moldudp64` handle 10-byte ASCII sessions, 64-bit big-endian sequence numbers, heartbeats (`message_count == 0`), End-of-Session (`0xFFFF`), and bounded data packets (`MAX_MESSAGES_PER_PACKET = 4096`), rejecting truncated headers, zero-length blocks, length mismatches, and trailing garbage.
 - **Length-Prefixed ITCH Stream (`frame.blood`):** `parse_itch_stream`, `parse_itch_stream_bounded`, and `encode_itch_stream` handle historical 2-byte big-endian length-prefixed NASDAQ ITCH 5.0 binary feed files.
-- **Strict Bidirectional Validation:** Both parse and encode enforce exact spec byte lengths, reject unknown message types, validate 48-bit timestamp bounds (`<= 0xFFFF_FFFF_FFFF`, rejecting `>= 2^48` with `Error.TimestampOverflow`), validate all enum discriminator bytes, and enforce printable ASCII (`0x20..=0x7E`) with zero silent truncation on fixed-width fields (`stock`, `attribution`, `reason`, `issue_subtype`, `session`).
+- **Strict Bidirectional Validation:** Both parse and encode enforce exact spec byte lengths across all 23 ITCH 5.0 message types (14 typed + 9 auxiliary), reject truly unknown message types, validate 48-bit timestamp bounds (`<= 0xFFFF_FFFF_FFFF`, rejecting `>= 2^48` with `Error.TimestampOverflow`), enforce message-specific `CrossType` rules (`Q`: `O`/`C`/`H`/`I`, `I`: `O`/`C`/`H`/`A`), validate all enum discriminator bytes, and enforce printable ASCII (`0x20..=0x7E`) with zero silent truncation on fixed-width fields (`stock`, `attribution`, `reason`, `issue_subtype`, `session`).
 
 ## Install
 
@@ -88,14 +104,14 @@ blood test --release --engine native
 blood test --release --guard=underflow
 blood test --release --asan
 blood test --fuzz 5s
-blood bench --samples 10 --min-ms 150
+blood bench --samples 15 --min-ms 150
 ./bench/compare/run.sh
 ```
 
 | Benchmark | Sampled Median (`-O3`, `--samples 15 --min-ms 150`) | Peak RSS | Notes |
 | :--- | ---: | ---: | :--- |
-| `blood_itch.bench_decode_itch_100_msgs` | **1,277.5 ns/iter** | 1.8 MiB | 100-message mixed ITCH 5.0 stream (`3,580 B`, ~78.3M msgs/sec, ~2.80 GB/s) |
-| `blood_itch.bench_roundtrip_moldudp64_packet` | **3,736.8 ns/iter** | 1.8 MiB | Full 100-message MoldUDP64 encode + decode roundtrip (`3,600 B`) |
+| `blood_itch.bench_decode_itch_100_msgs` | **1,377.0 ns/iter** | 1.8 MiB | 100-message mixed ITCH 5.0 stream (`3,580 B`, ~72.6M msgs/sec, ~2.60 GB/s) |
+| `blood_itch.bench_roundtrip_moldudp64_packet` | **3,783.2 ns/iter** | 1.8 MiB | Full 100-message MoldUDP64 encode + decode roundtrip (`3,600 B`) |
 
 See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust `-O3` (owned `String` and zero-copy `&'a str`) and Python stdlib comparison harness and methodology caveats.
 

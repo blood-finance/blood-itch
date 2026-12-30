@@ -561,25 +561,27 @@ test "Price4 formatting, 48-bit timestamp bounds, and all enum discriminators" {
     assert Side.from_byte('S')? == Side.Sell && Side.Sell.to_byte() == 'S'
     assert (try Side.from_byte('A')) == .Err(Error.InvalidSide)
 
-    // CrossType: O/C/H/I + invalid
+    // CrossType: O/C/H/I/A + invalid
     let cts: Vec<(u8, CrossType)> = [
         ('O', CrossType.Opening),
         ('C', CrossType.Closing),
         ('H', CrossType.HaltIpo),
         ('I', CrossType.Intraday),
+        ('A', CrossType.ExtendedTradingClose),
     ]
     for (b, ct) in cts {
         assert CrossType.from_byte(b)? == ct
         assert ct.to_byte() == b
     }
-    assert (try CrossType.from_byte('A')) == .Err(Error.InvalidCrossType)
+    assert (try CrossType.from_byte('Z')) == .Err(Error.InvalidCrossType)
 
-    // ImbalanceDirection: B/S/N/O + invalid
+    // ImbalanceDirection: B/S/N/O/P + invalid
     let dirs: Vec<(u8, ImbalanceDirection)> = [
         ('B', ImbalanceDirection.Buy),
         ('S', ImbalanceDirection.Sell),
         ('N', ImbalanceDirection.NoImbalance),
         ('O', ImbalanceDirection.InsufficientOrders),
+        ('P', ImbalanceDirection.Paused),
     ]
     for (b, dir) in dirs {
         assert ImbalanceDirection.from_byte(b)? == dir
@@ -916,6 +918,255 @@ test "length-prefixed ITCH 5.0 binary stream roundtrip, bounds, and rejections" 
 }
 
 // =============================================================================
+// 4b. NOII A/P Enums, Message-Specific CrossType, & 9 Auxiliary ITCH 5.0 Types
+// =============================================================================
+
+priv fn make_auxiliary_wire(msg_type: u8, len: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    out.push_byte(msg_type)
+    for i in 1..len {
+        out.push_byte(((i * 37 + msg_type.to_u64()) & 0xFF).to_u8())
+    }
+    out.into_vec()
+}
+
+test "NOII Paused ('P'), ExtendedTradingClose ('A'), and message-specific CrossType validation" {
+    // NOII (I) with ImbalanceDirection.Paused ('P') and CrossType.ExtendedTradingClose ('A')
+    let wire_noii_pa: Vec<u8> = [
+        0x49u8, 0x00u8, 0x58u8, 0x00u8, 0x10u8,
+        0x33u8, 0xD7u8, 0x58u8, 0xC0u8, 0x90u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xD4u8, 0xC0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xAFu8, 0xC8u8,
+        0x50u8, // 'P' = Paused
+        0x51u8, 0x51u8, 0x51u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x00u8, 0x4Du8, 0xD1u8, 0xE0u8,
+        0x00u8, 0x4Du8, 0xDBu8, 0xA4u8,
+        0x00u8, 0x4Du8, 0xD5u8, 0xC8u8,
+        0x41u8, // 'A' = ExtendedTradingClose
+        0x20u8, // ' '
+    ]
+    assert wire_noii_pa.len() == LEN_NOII
+    let expected_noii_pa: ItchMessage = ItchMessage.Noii(Noii {
+        header: sample_header(88u16, 16u16, 57_000_000_000_000),
+        paired_shares: 120_000,
+        imbalance_shares: 45_000,
+        imbalance_direction: ImbalanceDirection.Paused,
+        stock: "QQQ",
+        far_price4: 5_100_000u32,
+        near_price4: 5_102_500u32,
+        current_ref_price4: 5_101_000u32,
+        cross_type: CrossType.ExtendedTradingClose,
+        price_variation_indicator: ' ',
+    })
+    assert parse_message(wire_noii_pa)? == expected_noii_pa
+    assert encode_message(expected_noii_pa)? == wire_noii_pa
+
+    // NOII allows O, C, H, A; rejects I (Intraday) on both parse and encode
+    let noii_valid_cts: Vec<CrossType> = [
+        CrossType.Opening,
+        CrossType.Closing,
+        CrossType.HaltIpo,
+        CrossType.ExtendedTradingClose,
+    ]
+    for i in 0..noii_valid_cts.len() {
+        let m: ItchMessage = ItchMessage.Noii(Noii {
+            header: sample_header(88u16, 16u16, 57_000_000_000_000),
+            paired_shares: 100,
+            imbalance_shares: 10,
+            imbalance_direction: ImbalanceDirection.Paused,
+            stock: "QQQ",
+            far_price4: 10_000u32,
+            near_price4: 10_000u32,
+            current_ref_price4: 10_000u32,
+            cross_type: noii_valid_cts[i],
+            price_variation_indicator: 'L',
+        })
+        let w: Vec<u8> = encode_message(m)?
+        assert parse_message(w)? == m
+    }
+    let bad_noii_i: ItchMessage = ItchMessage.Noii(Noii {
+        header: sample_header(88u16, 16u16, 57_000_000_000_000),
+        paired_shares: 100,
+        imbalance_shares: 10,
+        imbalance_direction: ImbalanceDirection.Buy,
+        stock: "QQQ",
+        far_price4: 10_000u32,
+        near_price4: 10_000u32,
+        current_ref_price4: 10_000u32,
+        cross_type: CrossType.Intraday,
+        price_variation_indicator: 'L',
+    })
+    assert (try encode_message(bad_noii_i)) == .Err(Error.InvalidCrossType)
+    let wire_noii_bad_i: Vec<u8> = wire_noii_pa.clone()
+    wire_noii_bad_i[48] = 'I'
+    assert (try parse_message(wire_noii_bad_i)) == .Err(Error.InvalidCrossType)
+
+    // Cross Trade (Q) allows O, C, H, I; rejects A (ExtendedTradingClose) on both parse and encode
+    let trade_valid_cts: Vec<CrossType> = [
+        CrossType.Opening,
+        CrossType.Closing,
+        CrossType.HaltIpo,
+        CrossType.Intraday,
+    ]
+    for i in 0..trade_valid_cts.len() {
+        let m: ItchMessage = ItchMessage.TradeCross(TradeCross {
+            header: sample_header(77u16, 14u16, 34_200_000_000_500),
+            shares: 1_000,
+            stock: "SPY",
+            cross_price4: 5_901_250u32,
+            match_number: 99_999_999,
+            cross_type: trade_valid_cts[i],
+        })
+        let w: Vec<u8> = encode_message(m)?
+        assert parse_message(w)? == m
+    }
+    let bad_q_a: ItchMessage = ItchMessage.TradeCross(TradeCross {
+        header: sample_header(77u16, 14u16, 34_200_000_000_500),
+        shares: 1_000,
+        stock: "SPY",
+        cross_price4: 5_901_250u32,
+        match_number: 99_999_999,
+        cross_type: CrossType.ExtendedTradingClose,
+    })
+    assert (try encode_message(bad_q_a)) == .Err(Error.InvalidCrossType)
+    let wire_q_base: Vec<u8> = encode_message(ItchMessage.TradeCross(TradeCross {
+        header: sample_header(77u16, 14u16, 34_200_000_000_500),
+        shares: 1_000,
+        stock: "SPY",
+        cross_price4: 5_901_250u32,
+        match_number: 99_999_999,
+        cross_type: CrossType.Opening,
+    }))?
+    wire_q_base[39] = 'A'
+    assert (try parse_message(wire_q_base)) == .Err(Error.InvalidCrossType)
+}
+
+test "all 9 auxiliary ITCH 5.0 message types in MoldUDP64 packets and historical streams" {
+    let aux_specs: Vec<(u8, u64)> = [
+        ('Y', LEN_REG_SHO),
+        ('L', LEN_MARKET_PARTICIPANT_POSITION),
+        ('V', LEN_MWCB_DECLINE_LEVEL),
+        ('W', LEN_MWCB_STATUS),
+        ('K', LEN_IPO_QUOTING_PERIOD),
+        ('J', LEN_LULD_AUCTION_COLLAR),
+        ('h', LEN_OPERATIONAL_HALT),
+        ('N', LEN_RPII),
+        ('O', LEN_DIRECT_LISTING_CAPITAL_RAISE),
+    ]
+
+    // Verify exact lengths and lossless parse/encode roundtrip + wrong-length rejection for all 9
+    let mixed: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(12)
+    let add_msg: ItchMessage = ItchMessage.AddOrder(AddOrder {
+        header: sample_header(13u16, 1u16, 34_200_000_000_000),
+        order_ref: 1001,
+        side: Side.Buy,
+        shares: 200u32,
+        stock: "AAPL",
+        price4: 1_850_000u32,
+    })
+    let exec_msg: ItchMessage = ItchMessage.OrderExecuted(OrderExecuted {
+        header: sample_header(13u16, 2u16, 34_200_000_000_100),
+        order_ref: 1001,
+        executed_shares: 50u32,
+        match_number: 5001,
+    })
+    let cxl_msg: ItchMessage = ItchMessage.OrderCancel(OrderCancel {
+        header: sample_header(13u16, 3u16, 34_200_000_000_200),
+        order_ref: 1001,
+        canceled_shares: 25u32,
+    })
+    mixed.push(add_msg.clone())
+
+    for (msg_type, expected_len) in aux_specs {
+        assert expected_message_len(msg_type)? == expected_len
+        let wire: Vec<u8> = make_auxiliary_wire(msg_type, expected_len)
+        let parsed: ItchMessage = parse_message(wire)?
+        let expected_msg: ItchMessage = ItchMessage.Unsupported { msg_type, raw: wire.clone() }
+        assert parsed == expected_msg
+        assert message_wire_len(parsed) == expected_len
+        assert encode_message(parsed)? == wire
+
+        // Truncated by 1 byte rejected on both parse and encode
+        let short_wire: Vec<u8> = wire[0..(expected_len - 1)].to_vec()
+        assert (try parse_message(short_wire)) == .Err(Error.InvalidLength)
+        assert (try encode_message(ItchMessage.Unsupported { msg_type, raw: short_wire }))
+            == .Err(Error.InvalidLength)
+
+        // Extended by 1 byte rejected on both parse and encode
+        let long_wire: Vec<u8> = wire.clone()
+        long_wire.push(0x00u8)
+        assert (try parse_message(long_wire)) == .Err(Error.InvalidLength)
+        assert (try encode_message(ItchMessage.Unsupported { msg_type, raw: long_wire }))
+            == .Err(Error.InvalidLength)
+
+        mixed.push(parsed)
+    }
+
+    mixed.push(exec_msg.clone())
+    mixed.push(cxl_msg.clone())
+    assert mixed.len() == 12
+
+    // Invalid Unsupported encodings: unknown msg_type, core typed msg_type, mismatched raw[0]
+    assert (try encode_message(ItchMessage.Unsupported {
+        msg_type: 'Z',
+        raw: make_auxiliary_wire('Z', 20),
+    })) == .Err(Error.UnknownMessageType)
+    assert (try encode_message(ItchMessage.Unsupported {
+        msg_type: 'A',
+        raw: make_auxiliary_wire('A', LEN_ADD_ORDER),
+    })) == .Err(Error.UnknownMessageType)
+    let bad_tag_raw: Vec<u8> = make_auxiliary_wire('N', LEN_REG_SHO)
+    assert (try encode_message(ItchMessage.Unsupported {
+        msg_type: 'Y',
+        raw: bad_tag_raw,
+    })) == .Err(Error.InvalidPacket)
+
+    // Mixed MoldUDP64 packet preserves A, all 9 auxiliary types, E, and X losslessly
+    let pkt_wire: Vec<u8> = encode_moldudp64_packet("NSDQ-ITCH5", 77_001, mixed)?
+    let pkt: MoldUdp64Packet = parse_moldudp64_packet(pkt_wire)?
+    assert pkt.session == "NSDQ-ITCH5"
+    assert pkt.sequence_number == 77_001
+    assert pkt.messages == mixed
+    assert pkt.messages[0] == add_msg
+    assert pkt.messages[10] == exec_msg
+    assert pkt.messages[11] == cxl_msg
+    assert encode_moldudp64(pkt)? == pkt_wire
+
+    // Mixed historical length-prefixed ITCH 5.0 stream preserves all 12 messages losslessly
+    let stream_wire: Vec<u8> = encode_itch_stream(mixed)?
+    let stream_msgs: Vec<ItchMessage> = parse_itch_stream(stream_wire)?
+    assert stream_msgs == mixed
+
+    // MoldUDP64 packet & stream reject an auxiliary message with wrong length (e.g. 'Y' with 19B)
+    let bad_aux_stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let add_wire: Vec<u8> = encode_message(add_msg)?
+    bad_aux_stream.push_byte(0u8)
+    bad_aux_stream.push_byte(add_wire.len().to_u8())
+    for i in 0..add_wire.len() {
+        bad_aux_stream.push_byte(add_wire[i])
+    }
+    let bad_y: Vec<u8> = make_auxiliary_wire('Y', LEN_REG_SHO - 1)
+    bad_aux_stream.push_byte(0u8)
+    bad_aux_stream.push_byte(bad_y.len().to_u8())
+    for i in 0..bad_y.len() {
+        bad_aux_stream.push_byte(bad_y[i])
+    }
+    assert (try parse_itch_stream(bad_aux_stream)) == .Err(Error.InvalidLength)
+
+    let bad_aux_pkt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    let hdr_wire: Vec<u8> = encode_moldudp64_packet("NSDQ-ITCH5", 1, [])?
+    for i in 0..18 {
+        bad_aux_pkt.push_byte(hdr_wire[i])
+    }
+    bad_aux_pkt.push_byte(0u8)
+    bad_aux_pkt.push_byte(2u8)
+    for i in 0..bad_aux_stream.len() {
+        bad_aux_pkt.push_byte(bad_aux_stream.byte(i))
+    }
+    assert (try parse_moldudp64_packet(bad_aux_pkt)) == .Err(Error.InvalidLength)
+}
+
+// =============================================================================
 // 5. Seeded Structure-Aware & Random Fuzz Test
 // =============================================================================
 
@@ -933,7 +1184,7 @@ priv fn pick_side(mut t: std.Tape) -> Side {
     if t.pick(2) == 0 { Side.Buy } else { Side.Sell }
 }
 
-priv fn pick_cross(mut t: std.Tape) -> CrossType {
+priv fn pick_trade_cross(mut t: std.Tape) -> CrossType {
     match t.pick(4) {
         0 => CrossType.Opening
         1 => CrossType.Closing
@@ -942,7 +1193,36 @@ priv fn pick_cross(mut t: std.Tape) -> CrossType {
     }
 }
 
-test "seeded fuzz: all 14 ITCH messages, MoldUDP64, streams, mutations, and random bytes never trap" (seed: u64, mut t: std.Tape) {
+priv fn pick_noii_cross(mut t: std.Tape) -> CrossType {
+    match t.pick(4) {
+        0 => CrossType.Opening
+        1 => CrossType.Closing
+        2 => CrossType.HaltIpo
+        _ => CrossType.ExtendedTradingClose
+    }
+}
+
+priv fn pick_auxiliary(mut t: std.Tape) -> ItchMessage {
+    let (msg_type, len): (u8, u64) = match t.pick(9) {
+        0 => ('Y', LEN_REG_SHO)
+        1 => ('L', LEN_MARKET_PARTICIPANT_POSITION)
+        2 => ('V', LEN_MWCB_DECLINE_LEVEL)
+        3 => ('W', LEN_MWCB_STATUS)
+        4 => ('K', LEN_IPO_QUOTING_PERIOD)
+        5 => ('J', LEN_LULD_AUCTION_COLLAR)
+        6 => ('h', LEN_OPERATIONAL_HALT)
+        7 => ('N', LEN_RPII)
+        _ => ('O', LEN_DIRECT_LISTING_CAPITAL_RAISE)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    out.push_byte(msg_type)
+    for _ in 1..len {
+        out.push_byte(t.pick(256).to_u8())
+    }
+    ItchMessage.Unsupported { msg_type, raw: out.into_vec() }
+}
+
+test "seeded fuzz: all 14 core + 9 auxiliary ITCH messages, MoldUDP64, streams, mutations, and random bytes never trap" (seed: u64, mut t: std.Tape) {
     let batch: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(16)
     for _ in 0..16 {
         let h: ItchHeader = ItchHeader {
@@ -950,7 +1230,7 @@ test "seeded fuzz: all 14 ITCH messages, MoldUDP64, streams, mutations, and rand
             tracking_number: t.pick(65_536).to_u16(),
             timestamp_ns: (t.pick(0x1_0000_0000) << 16) | t.pick(65_536),
         }
-        let msg: ItchMessage = match t.pick(14) {
+        let msg: ItchMessage = match t.pick(15) {
             0 => ItchMessage.SystemEvent(SystemEvent {
                 header: h,
                 event_code: match t.pick(6) {
@@ -1053,29 +1333,31 @@ test "seeded fuzz: all 14 ITCH messages, MoldUDP64, streams, mutations, and rand
                 stock: pick_stock(mut t),
                 cross_price4: t.pick(100_000_000).to_u32(),
                 match_number: t.pick(1_000_000_000),
-                cross_type: pick_cross(mut t),
+                cross_type: pick_trade_cross(mut t),
             })
             12 => ItchMessage.BrokenTrade(BrokenTrade {
                 header: h,
                 match_number: t.pick(1_000_000_000),
             })
-            _ => ItchMessage.Noii(Noii {
+            13 => ItchMessage.Noii(Noii {
                 header: h,
                 paired_shares: t.pick(10_000_000),
                 imbalance_shares: t.pick(10_000_000),
-                imbalance_direction: match t.pick(4) {
+                imbalance_direction: match t.pick(5) {
                     0 => ImbalanceDirection.Buy
                     1 => ImbalanceDirection.Sell
                     2 => ImbalanceDirection.NoImbalance
-                    _ => ImbalanceDirection.InsufficientOrders
+                    3 => ImbalanceDirection.InsufficientOrders
+                    _ => ImbalanceDirection.Paused
                 },
                 stock: pick_stock(mut t),
                 far_price4: t.pick(100_000_000).to_u32(),
                 near_price4: t.pick(100_000_000).to_u32(),
                 current_ref_price4: t.pick(100_000_000).to_u32(),
-                cross_type: pick_cross(mut t),
+                cross_type: pick_noii_cross(mut t),
                 price_variation_indicator: 'L',
             })
+            _ => pick_auxiliary(mut t)
         }
 
         // Exact encode -> parse roundtrip
