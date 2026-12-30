@@ -1,6 +1,6 @@
 # Security Policy (`blood-itch`)
 
-> **Pre-Alpha / Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Do not deploy in production market-data ingestion or trading systems without an independent security and protocol audit.
+> **Pre-Alpha / Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Do not deploy in production market-data ingestion or trading systems without an independent security and protocol audit.
 
 ## Security Scope
 
