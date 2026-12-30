@@ -1,10 +1,62 @@
 # `blood-itch`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements a strict **NASDAQ TotalView-ITCH 5.0** big-endian binary parser, canonical encoder, and **MoldUDP64** / 2-byte length-prefixed stream framer covering all 14 typed core order-book, trade, directory, and auction-imbalance message types plus lossless length-validated passthrough (`ItchMessage.Unsupported`) for all 9 auxiliary ITCH 5.0 message types. Not audited for production market-data ingestion or trading systems.
+Zero-capability (`caps: []`), zero-float **NASDAQ TotalView-ITCH 5.0** big-endian binary codec and **MoldUDP64** / length-prefixed stream framer written in [Blood](https://github.com/anomalyco/blood).
 
-**`blood-itch`** is a zero-capability (`caps: []`), zero-float NASDAQ TotalView-ITCH 5.0 wire codec and MoldUDP64 packet framer written in [Blood](https://github.com/anomalyco/blood).
+> **Pre-alpha / unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`); not audited for production market-data ingestion or trading systems.
+
+## Real-Feed Edge Case: Mixed MoldUDP64 Packet (14 Typed + 9 Auxiliary Pass-Through)
+
+Production NASDAQ ITCH 5.0 packets interleave core order-book events with auxiliary regulatory messages (`Y`, `L`, `V`, `W`, `K`, `J`, `h`, `N`, `O`). Instead of aborting the packet or silently skipping unvalidated bytes, `blood-itch` decodes all 14 core types into typed structs and preserves all 9 auxiliary types losslessly as `ItchMessage.Unsupported { msg_type, raw }` with exact spec-length validation (verified in [`itch_tests.blood`](itch_tests.blood)):
+
+| Packet Slot | Message Type | Spec Length | `blood-itch` Behavior |
+| :--- | :--- | ---: | :--- |
+| `[0]` | `A` Add Order (`AAPL`, `500 @ 185.4250`) | `36 B` | Typed `ItchMessage.AddOrder` (`Price4 = 1_854_250u32`, zero floats) |
+| `[1..=9]` | `Y`, `L`, `V`, `W`, `K`, `J`, `h`, `N`, `O` | `12–48 B` | Lossless `ItchMessage.Unsupported { msg_type, raw }`; ±1 byte -> `Error.InvalidLength` |
+| `[10]` | `E` Order Executed (`50` shares) | `31 B` | Typed `ItchMessage.OrderExecuted` preserved at exact sequence offset |
+| `[11]` | `X` Order Cancel (`25` shares) | `23 B` | Typed `ItchMessage.OrderCancel`; unknown tag (e.g. `'?'`) -> `Error.UnknownMessageType` |
+
+On a 100-message mixed ITCH 5.0 stream (`3,580 B`, Apple M4 Max `-O3`), `blood-itch` decodes in **1,377.0 ns** (~72.6M msgs/sec) — within **1.02x** of owned-`String` Rust (**1,348.6 ns**), **39.4x faster** than Python (**54,238.2 ns**), while **zero-copy `&'a str` Rust is 1.74x faster at 789.2 ns** (see [bench/compare](bench/compare/README.md)). Reproduce with `blood test && ./bench/compare/run.sh`.
+
+> Star `blood-itch` to keep these ITCH 5.0 wire layouts, MoldUDP64 edge cases, and cross-language benchmarks handy.
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-itch@v0.1.0 --name blood_itch
+```
+
+## Quick Example
+
+```blood
+namespace example
+
+test "roundtrip ITCH 5.0 AddOrder inside MoldUDP64" {
+    let add: blood_itch.ItchMessage = blood_itch.ItchMessage.AddOrder(blood_itch.AddOrder {
+        header: blood_itch.ItchHeader {
+            stock_locate: 13u16,
+            tracking_number: 1u16,
+            timestamp_ns: 34_200_000_000_000,
+        },
+        order_ref: 1_000_001,
+        side: blood_itch.Side.Buy,
+        shares: 500u32,
+        stock: "AAPL",
+        price4: 1_854_250u32,
+    })
+
+    let wire: Vec<u8> = blood_itch.encode_moldudp64_packet("NSDQ-ITCH5", 42, [add])?
+    let pkt: blood_itch.MoldUdp64Packet = blood_itch.parse_moldudp64_packet(wire)?
+
+    assert pkt.session == "NSDQ-ITCH5"
+    assert pkt.sequence_number == 42
+    assert pkt.messages.len() == 1
+    assert blood_itch.format_price4(1_854_250u32) == "185.4250"
+}
+```
 
 ## Verification & Performance Scorecard
+
+Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; timings vary with CPU model and system load):
 
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
 | :--- | :--- |
@@ -12,7 +64,26 @@
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint findings (`{"lexicon": true}`) · **10/10** VM & `-O3` native · `--guard=underflow` · `--asan` |
 | **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,076** cases, **61** corpus, **1,119** edges) |
 | **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**60/60** killed, **0** survived, **0** unviable, **0** timeouts) |
-| **Native `-O3` Speed** | `decode_itch_100_msgs`: **1,377.0 ns** (~13.8 ns/msg, ~72.6M msgs/sec; **1.02x** of owned-`String` Rust, **39.4x faster** than Python; zero-copy `&str` Rust is 1.74x faster) — see [bench/compare](bench/compare/README.md) |
+| **Native `-O3` Speed** | `decode_itch_100_msgs`: **1,377.0 ns** (~13.8 ns/msg, ~72.6M msgs/sec; **1.02x** of owned-`String` Rust **1,348.6 ns**, **39.4x faster** than Python **54,238.2 ns**; zero-copy `&'a str` Rust is **1.74x faster** at **789.2 ns**) — see [bench/compare](bench/compare/README.md) |
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 15 --min-ms 150
+./bench/compare/run.sh
+```
+
+| Benchmark | Sampled Median (`-O3`, `--samples 15 --min-ms 150`) | Peak RSS | Notes |
+| :--- | ---: | ---: | :--- |
+| `blood_itch.bench_decode_itch_100_msgs` | **1,377.0 ns/iter** | 1.8 MiB | 100-message mixed ITCH 5.0 stream (`3,580 B`, ~72.6M msgs/sec, ~2.60 GB/s; zero-copy `&'a str` Rust: **789.2 ns**, owned-`String` Rust: **1,348.6 ns**) |
+| `blood_itch.bench_roundtrip_moldudp64_packet` | **3,783.2 ns/iter** | 1.8 MiB | Full 100-message MoldUDP64 encode + decode roundtrip (`3,600 B`; Rust `-O3`: **2,394.2 ns**, Python: **91,228.0 ns**) |
+
+See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust `-O3` (owned `String` and zero-copy `&'a str`) and Python stdlib comparison harness and methodology caveats.
 
 ## Supported NASDAQ TotalView-ITCH 5.0 Messages (`v0.1.0`)
 
@@ -56,64 +127,6 @@ All 9 remaining NASDAQ TotalView-ITCH 5.0 auxiliary message types decode lossles
 - **MoldUDP64 (`frame.blood`):** `parse_moldudp64_packet`, `encode_moldudp64_packet`, `encode_moldudp64_end_of_session`, and `encode_moldudp64` handle 10-byte ASCII sessions, 64-bit big-endian sequence numbers, heartbeats (`message_count == 0`), End-of-Session (`0xFFFF`), and bounded data packets (`MAX_MESSAGES_PER_PACKET = 4096`), rejecting truncated headers, zero-length blocks, length mismatches, and trailing garbage.
 - **Length-Prefixed ITCH Stream (`frame.blood`):** `parse_itch_stream`, `parse_itch_stream_bounded`, and `encode_itch_stream` handle historical 2-byte big-endian length-prefixed NASDAQ ITCH 5.0 binary feed files.
 - **Strict Bidirectional Validation:** Both parse and encode enforce exact spec byte lengths across all 23 ITCH 5.0 message types (14 typed + 9 auxiliary), reject truly unknown message types, validate 48-bit timestamp bounds (`<= 0xFFFF_FFFF_FFFF`, rejecting `>= 2^48` with `Error.TimestampOverflow`), enforce message-specific `CrossType` rules (`Q`: `O`/`C`/`H`/`I`, `I`: `O`/`C`/`H`/`A`), validate all enum discriminator bytes, and enforce printable ASCII (`0x20..=0x7E`) with zero silent truncation on fixed-width fields (`stock`, `attribution`, `reason`, `issue_subtype`, `session`).
-
-## Install
-
-```sh
-blood pkg add github:blood-finance/blood-itch@v0.1.0 --name blood_itch
-```
-
-## Quick Example
-
-```blood
-namespace example
-
-test "roundtrip ITCH 5.0 AddOrder inside MoldUDP64" {
-    let add: blood_itch.ItchMessage = blood_itch.ItchMessage.AddOrder(blood_itch.AddOrder {
-        header: blood_itch.ItchHeader {
-            stock_locate: 13u16,
-            tracking_number: 1u16,
-            timestamp_ns: 34_200_000_000_000,
-        },
-        order_ref: 1_000_001,
-        side: blood_itch.Side.Buy,
-        shares: 500u32,
-        stock: "AAPL",
-        price4: 1_854_250u32,
-    })
-
-    let wire: Vec<u8> = blood_itch.encode_moldudp64_packet("NSDQ-ITCH5", 42, [add])?
-    let pkt: blood_itch.MoldUdp64Packet = blood_itch.parse_moldudp64_packet(wire)?
-
-    assert pkt.session == "NSDQ-ITCH5"
-    assert pkt.sequence_number == 42
-    assert pkt.messages.len() == 1
-    assert blood_itch.format_price4(1_854_250u32) == "185.4250"
-}
-```
-
-## Verification & Benchmarks
-
-Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; timings vary with CPU model and system load):
-
-```sh
-blood check --all-errors
-blood lint
-blood test
-blood test --release --engine native
-blood test --release --guard=underflow
-blood test --release --asan
-blood test --fuzz 5s
-blood bench --samples 15 --min-ms 150
-./bench/compare/run.sh
-```
-
-| Benchmark | Sampled Median (`-O3`, `--samples 15 --min-ms 150`) | Peak RSS | Notes |
-| :--- | ---: | ---: | :--- |
-| `blood_itch.bench_decode_itch_100_msgs` | **1,377.0 ns/iter** | 1.8 MiB | 100-message mixed ITCH 5.0 stream (`3,580 B`, ~72.6M msgs/sec, ~2.60 GB/s) |
-| `blood_itch.bench_roundtrip_moldudp64_packet` | **3,783.2 ns/iter** | 1.8 MiB | Full 100-message MoldUDP64 encode + decode roundtrip (`3,600 B`) |
-
-See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust `-O3` (owned `String` and zero-copy `&'a str`) and Python stdlib comparison harness and methodology caveats.
 
 ## Contributing & Security
 
