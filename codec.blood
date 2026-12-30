@@ -1,0 +1,502 @@
+namespace blood_itch
+
+priv fn read_u16_be(buf: [u8], off: u64) -> u16 {
+    ((buf[off].to_u16() << 8) | buf[off + 1].to_u16())
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1].to_u32() << 16)
+        | (buf[off + 2].to_u32() << 8)
+        | buf[off + 3].to_u32()
+}
+
+priv fn read_u48_be(buf: [u8], off: u64) -> u64 {
+    (buf[off].to_u64() << 40)
+        | (buf[off + 1].to_u64() << 32)
+        | (buf[off + 2].to_u64() << 24)
+        | (buf[off + 3].to_u64() << 16)
+        | (buf[off + 4].to_u64() << 8)
+        | buf[off + 5].to_u64()
+}
+
+priv fn read_u64_be(buf: [u8], off: u64) -> u64 {
+    (buf[off].to_u64() << 56)
+        | (buf[off + 1].to_u64() << 48)
+        | (buf[off + 2].to_u64() << 40)
+        | (buf[off + 3].to_u64() << 32)
+        | (buf[off + 4].to_u64() << 24)
+        | (buf[off + 5].to_u64() << 16)
+        | (buf[off + 6].to_u64() << 8)
+        | buf[off + 7].to_u64()
+}
+
+priv fn write_u16_be(mut out: std.bytes.Bytes, val: u16) {
+    out.push_byte(((val >> 8) & 0xFFu16).to_u8())
+    out.push_byte((val & 0xFFu16).to_u8())
+}
+
+priv fn write_u32_be(mut out: std.bytes.Bytes, val: u32) {
+    out.push_byte(((val >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((val >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((val >> 8) & 0xFFu32).to_u8())
+    out.push_byte((val & 0xFFu32).to_u8())
+}
+
+priv fn write_u48_be(mut out: std.bytes.Bytes, val: u64) fails { Error } {
+    if val > MAX_TIMESTAMP_NS {
+        fail Error.TimestampOverflow
+    }
+    out.push_byte(((val >> 40) & 0xFF).to_u8())
+    out.push_byte(((val >> 32) & 0xFF).to_u8())
+    out.push_byte(((val >> 24) & 0xFF).to_u8())
+    out.push_byte(((val >> 16) & 0xFF).to_u8())
+    out.push_byte(((val >> 8) & 0xFF).to_u8())
+    out.push_byte((val & 0xFF).to_u8())
+}
+
+priv fn write_u64_be(mut out: std.bytes.Bytes, val: u64) {
+    out.push_byte(((val >> 56) & 0xFF).to_u8())
+    out.push_byte(((val >> 48) & 0xFF).to_u8())
+    out.push_byte(((val >> 40) & 0xFF).to_u8())
+    out.push_byte(((val >> 32) & 0xFF).to_u8())
+    out.push_byte(((val >> 24) & 0xFF).to_u8())
+    out.push_byte(((val >> 16) & 0xFF).to_u8())
+    out.push_byte(((val >> 8) & 0xFF).to_u8())
+    out.push_byte((val & 0xFF).to_u8())
+}
+
+priv fn check_ascii_byte(b: u8) -> u8 fails { Error } {
+    if b < 0x20u8 || b > 0x7Eu8 {
+        fail Error.InvalidAscii
+    }
+    b
+}
+
+priv fn read_fixed_ascii(buf: [u8], off: u64, width: u64) -> str fails { Error } {
+    let end: u64 = off + width
+    for i in off..end {
+        let b: u8 = buf[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            fail Error.InvalidAscii
+        }
+    }
+    let trim_end: u64 = end
+    while trim_end > off && buf[trim_end - 1] == 0x20u8 {
+        trim_end -= 1
+    }
+    std.text.from_utf8_slice(buf[off..trim_end]) ?? fail Error.InvalidAscii
+}
+
+priv fn write_fixed_ascii(mut out: std.bytes.Bytes, s: str, width: u64) fails { Error } {
+    let b: [u8] = s
+    if b.len() > width {
+        fail Error.InvalidAscii
+    }
+    for i in 0..b.len() {
+        let ch: u8 = check_ascii_byte(b[i])?
+        out.push_byte(ch)
+    }
+    for _ in b.len()..width {
+        out.push_byte(0x20u8)
+    }
+}
+
+priv fn read_header(buf: [u8]) -> ItchHeader {
+    ItchHeader {
+        stock_locate: read_u16_be(buf, 1),
+        tracking_number: read_u16_be(buf, 3),
+        timestamp_ns: read_u48_be(buf, 5),
+    }
+}
+
+priv fn write_header(mut out: std.bytes.Bytes, msg_type: u8, header: ItchHeader) fails { Error } {
+    out.push_byte(msg_type)
+    write_u16_be(mut out, header.stock_locate)
+    write_u16_be(mut out, header.tracking_number)
+    write_u48_be(mut out, header.timestamp_ns)?
+}
+
+priv fn parse_printable(b: u8) -> bool fails { Error } {
+    match b {
+        'Y' => true
+        'N' => false
+        _ => fail Error.InvalidPrintable
+    }
+}
+
+/// Returns the exact NASDAQ TotalView-ITCH 5.0 wire byte length for a supported message type.
+pub fn expected_message_len(msg_type: u8) -> u64 fails { Error } {
+    match msg_type {
+        'S' => LEN_SYSTEM_EVENT
+        'R' => LEN_STOCK_DIRECTORY
+        'H' => LEN_STOCK_TRADING_ACTION
+        'A' => LEN_ADD_ORDER
+        'F' => LEN_ADD_ORDER_MPID
+        'E' => LEN_ORDER_EXECUTED
+        'C' => LEN_ORDER_EXECUTED_WITH_PRICE
+        'X' => LEN_ORDER_CANCEL
+        'D' => LEN_ORDER_DELETE
+        'U' => LEN_ORDER_REPLACE
+        'P' => LEN_TRADE_NON_CROSS
+        'Q' => LEN_TRADE_CROSS
+        'B' => LEN_BROKEN_TRADE
+        'I' => LEN_NOII
+        _ => fail Error.UnknownMessageType
+    }
+}
+
+/// Returns the exact wire byte length of a typed `ItchMessage`.
+pub fn message_wire_len(msg: ItchMessage) -> u64 {
+    match msg {
+        .SystemEvent(_) => LEN_SYSTEM_EVENT
+        .StockDirectory(_) => LEN_STOCK_DIRECTORY
+        .StockTradingAction(_) => LEN_STOCK_TRADING_ACTION
+        .AddOrder(_) => LEN_ADD_ORDER
+        .AddOrderMpid(_) => LEN_ADD_ORDER_MPID
+        .OrderExecuted(_) => LEN_ORDER_EXECUTED
+        .OrderExecutedWithPrice(_) => LEN_ORDER_EXECUTED_WITH_PRICE
+        .OrderCancel(_) => LEN_ORDER_CANCEL
+        .OrderDelete(_) => LEN_ORDER_DELETE
+        .OrderReplace(_) => LEN_ORDER_REPLACE
+        .TradeNonCross(_) => LEN_TRADE_NON_CROSS
+        .TradeCross(_) => LEN_TRADE_CROSS
+        .BrokenTrade(_) => LEN_BROKEN_TRADE
+        .Noii(_) => LEN_NOII
+    }
+}
+
+/// Strictly parses a single NASDAQ TotalView-ITCH 5.0 wire message.
+///
+/// Rejects empty frames, unknown message types, truncated or trailing-garbage frames,
+/// invalid enum discriminators, and non-printable ASCII bytes in fixed-width fields.
+pub fn parse_message(buf: [u8]) -> ItchMessage fails { Error } {
+    if buf.len() == 0 {
+        fail Error.InvalidLength
+    }
+    let msg_type: u8 = buf[0]
+    let expected_len: u64 = expected_message_len(msg_type)?
+    if buf.len() != expected_len {
+        fail Error.InvalidLength
+    }
+    let header: ItchHeader = read_header(buf)
+    match msg_type {
+        'S' => {
+            let event_code: EventCode = EventCode.from_byte(buf[11])?
+            ItchMessage.SystemEvent(SystemEvent { header, event_code })
+        }
+        'R' => {
+            let stock: str = read_fixed_ascii(buf, 11, 8)?
+            let market_category: u8 = check_ascii_byte(buf[19])?
+            let financial_status: u8 = check_ascii_byte(buf[20])?
+            let round_lot_size: u32 = read_u32_be(buf, 21)
+            let round_lots_only: u8 = check_ascii_byte(buf[25])?
+            let issue_classification: u8 = check_ascii_byte(buf[26])?
+            let issue_subtype: str = read_fixed_ascii(buf, 27, 2)?
+            let authenticity: u8 = check_ascii_byte(buf[29])?
+            let short_sale_threshold: u8 = check_ascii_byte(buf[30])?
+            let ipo_flag: u8 = check_ascii_byte(buf[31])?
+            let luld_ref_price_tier: u8 = check_ascii_byte(buf[32])?
+            let etp_flag: u8 = check_ascii_byte(buf[33])?
+            let etp_leverage_factor: u32 = read_u32_be(buf, 34)
+            let inverse_indicator: u8 = check_ascii_byte(buf[38])?
+            ItchMessage.StockDirectory(StockDirectory {
+                header,
+                stock,
+                market_category,
+                financial_status,
+                round_lot_size,
+                round_lots_only,
+                issue_classification,
+                issue_subtype,
+                authenticity,
+                short_sale_threshold,
+                ipo_flag,
+                luld_ref_price_tier,
+                etp_flag,
+                etp_leverage_factor,
+                inverse_indicator,
+            })
+        }
+        'H' => {
+            let stock: str = read_fixed_ascii(buf, 11, 8)?
+            let trading_state: TradingState = TradingState.from_byte(buf[19])?
+            let reserved: u8 = check_ascii_byte(buf[20])?
+            let reason: str = read_fixed_ascii(buf, 21, 4)?
+            ItchMessage.StockTradingAction(StockTradingAction {
+                header,
+                stock,
+                trading_state,
+                reserved,
+                reason,
+            })
+        }
+        'A' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            let side: Side = Side.from_byte(buf[19])?
+            let shares: u32 = read_u32_be(buf, 20)
+            let stock: str = read_fixed_ascii(buf, 24, 8)?
+            let price4: u32 = read_u32_be(buf, 32)
+            ItchMessage.AddOrder(AddOrder {
+                header,
+                order_ref,
+                side,
+                shares,
+                stock,
+                price4,
+            })
+        }
+        'F' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            let side: Side = Side.from_byte(buf[19])?
+            let shares: u32 = read_u32_be(buf, 20)
+            let stock: str = read_fixed_ascii(buf, 24, 8)?
+            let price4: u32 = read_u32_be(buf, 32)
+            let attribution: str = read_fixed_ascii(buf, 36, 4)?
+            ItchMessage.AddOrderMpid(AddOrderMpid {
+                header,
+                order_ref,
+                side,
+                shares,
+                stock,
+                price4,
+                attribution,
+            })
+        }
+        'E' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            let executed_shares: u32 = read_u32_be(buf, 19)
+            let match_number: u64 = read_u64_be(buf, 23)
+            ItchMessage.OrderExecuted(OrderExecuted {
+                header,
+                order_ref,
+                executed_shares,
+                match_number,
+            })
+        }
+        'C' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            let executed_shares: u32 = read_u32_be(buf, 19)
+            let match_number: u64 = read_u64_be(buf, 23)
+            let printable: bool = parse_printable(buf[31])?
+            let execution_price4: u32 = read_u32_be(buf, 32)
+            ItchMessage.OrderExecutedWithPrice(OrderExecutedWithPrice {
+                header,
+                order_ref,
+                executed_shares,
+                match_number,
+                printable,
+                execution_price4,
+            })
+        }
+        'X' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            let canceled_shares: u32 = read_u32_be(buf, 19)
+            ItchMessage.OrderCancel(OrderCancel {
+                header,
+                order_ref,
+                canceled_shares,
+            })
+        }
+        'D' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            ItchMessage.OrderDelete(OrderDelete { header, order_ref })
+        }
+        'U' => {
+            let orig_order_ref: u64 = read_u64_be(buf, 11)
+            let new_order_ref: u64 = read_u64_be(buf, 19)
+            let shares: u32 = read_u32_be(buf, 27)
+            let price4: u32 = read_u32_be(buf, 31)
+            ItchMessage.OrderReplace(OrderReplace {
+                header,
+                orig_order_ref,
+                new_order_ref,
+                shares,
+                price4,
+            })
+        }
+        'P' => {
+            let order_ref: u64 = read_u64_be(buf, 11)
+            let side: Side = Side.from_byte(buf[19])?
+            let shares: u32 = read_u32_be(buf, 20)
+            let stock: str = read_fixed_ascii(buf, 24, 8)?
+            let price4: u32 = read_u32_be(buf, 32)
+            let match_number: u64 = read_u64_be(buf, 36)
+            ItchMessage.TradeNonCross(TradeNonCross {
+                header,
+                order_ref,
+                side,
+                shares,
+                stock,
+                price4,
+                match_number,
+            })
+        }
+        'Q' => {
+            let shares: u64 = read_u64_be(buf, 11)
+            let stock: str = read_fixed_ascii(buf, 19, 8)?
+            let cross_price4: u32 = read_u32_be(buf, 27)
+            let match_number: u64 = read_u64_be(buf, 31)
+            let cross_type: CrossType = CrossType.from_byte(buf[39])?
+            ItchMessage.TradeCross(TradeCross {
+                header,
+                shares,
+                stock,
+                cross_price4,
+                match_number,
+                cross_type,
+            })
+        }
+        'B' => {
+            let match_number: u64 = read_u64_be(buf, 11)
+            ItchMessage.BrokenTrade(BrokenTrade { header, match_number })
+        }
+        _ => {
+            let paired_shares: u64 = read_u64_be(buf, 11)
+            let imbalance_shares: u64 = read_u64_be(buf, 19)
+            let imbalance_direction: ImbalanceDirection = ImbalanceDirection.from_byte(buf[27])?
+            let stock: str = read_fixed_ascii(buf, 28, 8)?
+            let far_price4: u32 = read_u32_be(buf, 36)
+            let near_price4: u32 = read_u32_be(buf, 40)
+            let current_ref_price4: u32 = read_u32_be(buf, 44)
+            let cross_type: CrossType = CrossType.from_byte(buf[48])?
+            let price_variation_indicator: u8 = check_ascii_byte(buf[49])?
+            ItchMessage.Noii(Noii {
+                header,
+                paired_shares,
+                imbalance_shares,
+                imbalance_direction,
+                stock,
+                far_price4,
+                near_price4,
+                current_ref_price4,
+                cross_type,
+                price_variation_indicator,
+            })
+        }
+    }
+}
+
+/// Appends the canonical big-endian ITCH 5.0 wire encoding of `msg` into `out`.
+///
+/// Validates 48-bit timestamp bounds (`<= 0xFFFF_FFFF_FFFF`), printable ASCII bytes, and exact
+/// fixed-width field bounds (zero silent truncation).
+pub fn encode_message_into(msg: ItchMessage, mut out: std.bytes.Bytes) fails { Error } {
+    match msg {
+        .SystemEvent(m) => {
+            write_header(mut out, 'S', m.header)?
+            out.push_byte(m.event_code.to_byte())
+        }
+        .StockDirectory(m) => {
+            write_header(mut out, 'R', m.header)?
+            write_fixed_ascii(mut out, m.stock, 8)?
+            out.push_byte(check_ascii_byte(m.market_category)?)
+            out.push_byte(check_ascii_byte(m.financial_status)?)
+            write_u32_be(mut out, m.round_lot_size)
+            out.push_byte(check_ascii_byte(m.round_lots_only)?)
+            out.push_byte(check_ascii_byte(m.issue_classification)?)
+            write_fixed_ascii(mut out, m.issue_subtype, 2)?
+            out.push_byte(check_ascii_byte(m.authenticity)?)
+            out.push_byte(check_ascii_byte(m.short_sale_threshold)?)
+            out.push_byte(check_ascii_byte(m.ipo_flag)?)
+            out.push_byte(check_ascii_byte(m.luld_ref_price_tier)?)
+            out.push_byte(check_ascii_byte(m.etp_flag)?)
+            write_u32_be(mut out, m.etp_leverage_factor)
+            out.push_byte(check_ascii_byte(m.inverse_indicator)?)
+        }
+        .StockTradingAction(m) => {
+            write_header(mut out, 'H', m.header)?
+            write_fixed_ascii(mut out, m.stock, 8)?
+            out.push_byte(m.trading_state.to_byte())
+            out.push_byte(check_ascii_byte(m.reserved)?)
+            write_fixed_ascii(mut out, m.reason, 4)?
+        }
+        .AddOrder(m) => {
+            write_header(mut out, 'A', m.header)?
+            write_u64_be(mut out, m.order_ref)
+            out.push_byte(m.side.to_byte())
+            write_u32_be(mut out, m.shares)
+            write_fixed_ascii(mut out, m.stock, 8)?
+            write_u32_be(mut out, m.price4)
+        }
+        .AddOrderMpid(m) => {
+            write_header(mut out, 'F', m.header)?
+            write_u64_be(mut out, m.order_ref)
+            out.push_byte(m.side.to_byte())
+            write_u32_be(mut out, m.shares)
+            write_fixed_ascii(mut out, m.stock, 8)?
+            write_u32_be(mut out, m.price4)
+            write_fixed_ascii(mut out, m.attribution, 4)?
+        }
+        .OrderExecuted(m) => {
+            write_header(mut out, 'E', m.header)?
+            write_u64_be(mut out, m.order_ref)
+            write_u32_be(mut out, m.executed_shares)
+            write_u64_be(mut out, m.match_number)
+        }
+        .OrderExecutedWithPrice(m) => {
+            write_header(mut out, 'C', m.header)?
+            write_u64_be(mut out, m.order_ref)
+            write_u32_be(mut out, m.executed_shares)
+            write_u64_be(mut out, m.match_number)
+            out.push_byte(if m.printable { 'Y' } else { 'N' })
+            write_u32_be(mut out, m.execution_price4)
+        }
+        .OrderCancel(m) => {
+            write_header(mut out, 'X', m.header)?
+            write_u64_be(mut out, m.order_ref)
+            write_u32_be(mut out, m.canceled_shares)
+        }
+        .OrderDelete(m) => {
+            write_header(mut out, 'D', m.header)?
+            write_u64_be(mut out, m.order_ref)
+        }
+        .OrderReplace(m) => {
+            write_header(mut out, 'U', m.header)?
+            write_u64_be(mut out, m.orig_order_ref)
+            write_u64_be(mut out, m.new_order_ref)
+            write_u32_be(mut out, m.shares)
+            write_u32_be(mut out, m.price4)
+        }
+        .TradeNonCross(m) => {
+            write_header(mut out, 'P', m.header)?
+            write_u64_be(mut out, m.order_ref)
+            out.push_byte(m.side.to_byte())
+            write_u32_be(mut out, m.shares)
+            write_fixed_ascii(mut out, m.stock, 8)?
+            write_u32_be(mut out, m.price4)
+            write_u64_be(mut out, m.match_number)
+        }
+        .TradeCross(m) => {
+            write_header(mut out, 'Q', m.header)?
+            write_u64_be(mut out, m.shares)
+            write_fixed_ascii(mut out, m.stock, 8)?
+            write_u32_be(mut out, m.cross_price4)
+            write_u64_be(mut out, m.match_number)
+            out.push_byte(m.cross_type.to_byte())
+        }
+        .BrokenTrade(m) => {
+            write_header(mut out, 'B', m.header)?
+            write_u64_be(mut out, m.match_number)
+        }
+        .Noii(m) => {
+            write_header(mut out, 'I', m.header)?
+            write_u64_be(mut out, m.paired_shares)
+            write_u64_be(mut out, m.imbalance_shares)
+            out.push_byte(m.imbalance_direction.to_byte())
+            write_fixed_ascii(mut out, m.stock, 8)?
+            write_u32_be(mut out, m.far_price4)
+            write_u32_be(mut out, m.near_price4)
+            write_u32_be(mut out, m.current_ref_price4)
+            out.push_byte(m.cross_type.to_byte())
+            out.push_byte(check_ascii_byte(m.price_variation_indicator)?)
+        }
+    }
+}
+
+/// Encodes a single typed `ItchMessage` into its canonical big-endian wire bytes.
+pub fn encode_message(msg: ItchMessage) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(message_wire_len(msg))
+    encode_message_into(msg, mut out)?
+    out.into_vec()
+}

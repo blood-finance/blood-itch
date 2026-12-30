@@ -1,0 +1,1119 @@
+namespace blood_itch
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+priv fn sample_header(locate: u16, tracking: u16, ts: u64) -> ItchHeader {
+    ItchHeader {
+        stock_locate: locate,
+        tracking_number: tracking,
+        timestamp_ns: ts,
+    }
+}
+
+priv fn make_all_14_messages() -> Vec<ItchMessage> {
+    let msgs: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(14)
+    msgs.push(ItchMessage.SystemEvent(SystemEvent {
+        header: sample_header(0u16, 1u16, 0x0102_0304_0506),
+        event_code: EventCode.StartOfMarketHours,
+    }))
+    msgs.push(ItchMessage.StockDirectory(StockDirectory {
+        header: sample_header(13u16, 2u16, 14_400_000_000_000),
+        stock: "AAPL",
+        market_category: 'Q',
+        financial_status: 'N',
+        round_lot_size: 100u32,
+        round_lots_only: 'N',
+        issue_classification: 'C',
+        issue_subtype: "Z",
+        authenticity: 'P',
+        short_sale_threshold: 'N',
+        ipo_flag: ' ',
+        luld_ref_price_tier: '1',
+        etp_flag: 'N',
+        etp_leverage_factor: 0u32,
+        inverse_indicator: 'N',
+    }))
+    msgs.push(ItchMessage.StockTradingAction(StockTradingAction {
+        header: sample_header(13u16, 3u16, 1),
+        stock: "AAPL",
+        trading_state: TradingState.Trading,
+        reserved: ' ',
+        reason: "LULD",
+    }))
+    msgs.push(ItchMessage.AddOrder(AddOrder {
+        header: sample_header(258u16, 772u16, 0x1F1E_1D1C_1B1A),
+        order_ref: 0x0102_0304_0506_0708,
+        side: Side.Buy,
+        shares: 500u32,
+        stock: "NVDA",
+        price4: 1_854_282u32,
+    }))
+    msgs.push(ItchMessage.AddOrderMpid(AddOrderMpid {
+        header: sample_header(258u16, 772u16, 0x1F1E_1D1C_1B1A),
+        order_ref: 0x0102_0304_0506_0708,
+        side: Side.Sell,
+        shares: 500u32,
+        stock: "NVDA",
+        price4: 1_854_282u32,
+        attribution: "NSDQ",
+    }))
+    msgs.push(ItchMessage.OrderExecuted(OrderExecuted {
+        header: sample_header(42u16, 7u16, 0x0000_1234_5678),
+        order_ref: 65_537,
+        executed_shares: 100u32,
+        match_number: 1_000_000,
+    }))
+    msgs.push(ItchMessage.OrderExecutedWithPrice(OrderExecutedWithPrice {
+        header: sample_header(42u16, 7u16, 0x0000_1234_5678),
+        order_ref: 65_537,
+        executed_shares: 100u32,
+        match_number: 1_000_000,
+        printable: true,
+        execution_price4: 1_854_250u32,
+    }))
+    msgs.push(ItchMessage.OrderCancel(OrderCancel {
+        header: sample_header(9u16, 10u16, 999_999),
+        order_ref: 123_456_789,
+        canceled_shares: 200u32,
+    }))
+    msgs.push(ItchMessage.OrderDelete(OrderDelete {
+        header: sample_header(9u16, 11u16, 1_000_000),
+        order_ref: 123_456_789,
+    }))
+    msgs.push(ItchMessage.OrderReplace(OrderReplace {
+        header: sample_header(9u16, 12u16, 1_000_001),
+        orig_order_ref: 111_222,
+        new_order_ref: 333_444,
+        shares: 750u32,
+        price4: 2_500_000u32,
+    }))
+    msgs.push(ItchMessage.TradeNonCross(TradeNonCross {
+        header: sample_header(55u16, 13u16, 34_200_000_000_000),
+        order_ref: 9_876_543,
+        side: Side.Buy,
+        shares: 300u32,
+        stock: "MSFT",
+        price4: 4_125_000u32,
+        match_number: 88_888_888,
+    }))
+    msgs.push(ItchMessage.TradeCross(TradeCross {
+        header: sample_header(77u16, 14u16, 34_200_000_000_500),
+        shares: 5_000_000_000,
+        stock: "SPY",
+        cross_price4: 5_901_250u32,
+        match_number: 99_999_999,
+        cross_type: CrossType.Opening,
+    }))
+    msgs.push(ItchMessage.BrokenTrade(BrokenTrade {
+        header: sample_header(77u16, 15u16, 34_200_000_001_000),
+        match_number: 99_999_999,
+    }))
+    msgs.push(ItchMessage.Noii(Noii {
+        header: sample_header(88u16, 16u16, 57_000_000_000_000),
+        paired_shares: 120_000,
+        imbalance_shares: 45_000,
+        imbalance_direction: ImbalanceDirection.Buy,
+        stock: "QQQ",
+        far_price4: 5_100_000u32,
+        near_price4: 5_102_500u32,
+        current_ref_price4: 5_101_000u32,
+        cross_type: CrossType.Closing,
+        price_variation_indicator: 'L',
+    }))
+    msgs
+}
+
+// =============================================================================
+// 1. Golden Byte-Exact NASDAQ ITCH 5.0 Wire Vectors (All 14 Message Types)
+// =============================================================================
+
+test "golden byte-exact ITCH 5.0 vectors: S, R, H, A, F, E, C" {
+    // S — System Event (12 bytes)
+    let wire_s: Vec<u8> = [
+        0x53u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8,
+        0x51u8,
+    ]
+    assert wire_s.len() == LEN_SYSTEM_EVENT
+    let msg_s: ItchMessage = parse_message(wire_s)?
+    assert msg_s == ItchMessage.SystemEvent(SystemEvent {
+        header: ItchHeader {
+            stock_locate: 0u16,
+            tracking_number: 1u16,
+            timestamp_ns: 0x0102_0304_0506,
+        },
+        event_code: EventCode.StartOfMarketHours,
+    })
+    assert encode_message(msg_s)? == wire_s
+
+    // R — Stock Directory (39 bytes)
+    let wire_r: Vec<u8> = [
+        0x52u8, 0x00u8, 0x0Du8, 0x00u8, 0x02u8,
+        0x0Du8, 0x18u8, 0xC2u8, 0xE2u8, 0x80u8, 0x00u8,
+        0x41u8, 0x41u8, 0x50u8, 0x4Cu8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x51u8, 0x4Eu8,
+        0x00u8, 0x00u8, 0x00u8, 0x64u8,
+        0x4Eu8, 0x43u8, 0x5Au8, 0x20u8, 0x50u8, 0x4Eu8, 0x20u8, 0x31u8, 0x4Eu8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x59u8,
+    ]
+    assert wire_r.len() == LEN_STOCK_DIRECTORY
+    let msg_r: ItchMessage = parse_message(wire_r)?
+    assert msg_r == ItchMessage.StockDirectory(StockDirectory {
+        header: ItchHeader {
+            stock_locate: 13u16,
+            tracking_number: 2u16,
+            timestamp_ns: 14_400_000_000_000,
+        },
+        stock: "AAPL",
+        market_category: 'Q',
+        financial_status: 'N',
+        round_lot_size: 100u32,
+        round_lots_only: 'N',
+        issue_classification: 'C',
+        issue_subtype: "Z",
+        authenticity: 'P',
+        short_sale_threshold: 'N',
+        ipo_flag: ' ',
+        luld_ref_price_tier: '1',
+        etp_flag: 'N',
+        etp_leverage_factor: 2u32,
+        inverse_indicator: 'Y',
+    })
+    assert encode_message(msg_r)? == wire_r
+
+    // H — Stock Trading Action (25 bytes)
+    let wire_h: Vec<u8> = [
+        0x48u8, 0x00u8, 0x0Du8, 0x00u8, 0x03u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x41u8, 0x41u8, 0x50u8, 0x4Cu8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x54u8, 0x20u8,
+        0x4Cu8, 0x55u8, 0x4Cu8, 0x44u8,
+    ]
+    assert wire_h.len() == LEN_STOCK_TRADING_ACTION
+    let msg_h: ItchMessage = parse_message(wire_h)?
+    assert msg_h == ItchMessage.StockTradingAction(StockTradingAction {
+        header: ItchHeader { stock_locate: 13u16, tracking_number: 3u16, timestamp_ns: 1 },
+        stock: "AAPL",
+        trading_state: TradingState.Trading,
+        reserved: ' ',
+        reason: "LULD",
+    })
+    assert encode_message(msg_h)? == wire_h
+
+    // Also test H with all-spaces reason preceded by reserved=' ' (exercises trim_end > off boundary)
+    let wire_h_blank: Vec<u8> = [
+        0x48u8, 0x00u8, 0x0Du8, 0x00u8, 0x03u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x48u8, 0x20u8,
+        0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    ]
+    let msg_h_blank: ItchMessage = parse_message(wire_h_blank)?
+    assert msg_h_blank == ItchMessage.StockTradingAction(StockTradingAction {
+        header: ItchHeader { stock_locate: 13u16, tracking_number: 3u16, timestamp_ns: 1 },
+        stock: "",
+        trading_state: TradingState.Halted,
+        reserved: ' ',
+        reason: "",
+    })
+    assert encode_message(msg_h_blank)? == wire_h_blank
+
+    // A — Add Order No MPID (36 bytes)
+    let wire_a: Vec<u8> = [
+        0x41u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8,
+        0x1Fu8, 0x1Eu8, 0x1Du8, 0x1Cu8, 0x1Bu8, 0x1Au8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x42u8,
+        0x00u8, 0x00u8, 0x01u8, 0xF4u8,
+        0x4Eu8, 0x56u8, 0x44u8, 0x41u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x00u8, 0x1Cu8, 0x4Bu8, 0x4Au8,
+    ]
+    assert wire_a.len() == LEN_ADD_ORDER
+    let msg_a: ItchMessage = parse_message(wire_a)?
+    assert msg_a == ItchMessage.AddOrder(AddOrder {
+        header: ItchHeader {
+            stock_locate: 0x0102u16,
+            tracking_number: 0x0304u16,
+            timestamp_ns: 0x1F1E_1D1C_1B1A,
+        },
+        order_ref: 0x0102_0304_0506_0708,
+        side: Side.Buy,
+        shares: 500u32,
+        stock: "NVDA",
+        price4: 1_854_282u32,
+    })
+    assert encode_message(msg_a)? == wire_a
+
+    // F — Add Order With MPID Attribution (40 bytes)
+    let wire_f: Vec<u8> = [
+        0x46u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8,
+        0x1Fu8, 0x1Eu8, 0x1Du8, 0x1Cu8, 0x1Bu8, 0x1Au8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x53u8,
+        0x00u8, 0x00u8, 0x01u8, 0xF4u8,
+        0x4Eu8, 0x56u8, 0x44u8, 0x41u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x00u8, 0x1Cu8, 0x4Bu8, 0x4Au8,
+        0x4Eu8, 0x53u8, 0x44u8, 0x51u8,
+    ]
+    assert wire_f.len() == LEN_ADD_ORDER_MPID
+    let msg_f: ItchMessage = parse_message(wire_f)?
+    assert msg_f == ItchMessage.AddOrderMpid(AddOrderMpid {
+        header: ItchHeader {
+            stock_locate: 0x0102u16,
+            tracking_number: 0x0304u16,
+            timestamp_ns: 0x1F1E_1D1C_1B1A,
+        },
+        order_ref: 0x0102_0304_0506_0708,
+        side: Side.Sell,
+        shares: 500u32,
+        stock: "NVDA",
+        price4: 1_854_282u32,
+        attribution: "NSDQ",
+    })
+    assert encode_message(msg_f)? == wire_f
+
+    // E — Order Executed (31 bytes)
+    let wire_e: Vec<u8> = [
+        0x45u8, 0x00u8, 0x2Au8, 0x00u8, 0x07u8,
+        0x00u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x64u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x42u8, 0x40u8,
+    ]
+    assert wire_e.len() == LEN_ORDER_EXECUTED
+    let msg_e: ItchMessage = parse_message(wire_e)?
+    assert msg_e == ItchMessage.OrderExecuted(OrderExecuted {
+        header: ItchHeader { stock_locate: 42u16, tracking_number: 7u16, timestamp_ns: 0x1234_5678 },
+        order_ref: 65_537,
+        executed_shares: 100u32,
+        match_number: 1_000_000,
+    })
+    assert encode_message(msg_e)? == wire_e
+
+    // C — Order Executed With Price (36 bytes, printable = 'Y' and 'N')
+    let wire_c: Vec<u8> = [
+        0x43u8, 0x00u8, 0x2Au8, 0x00u8, 0x07u8,
+        0x00u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x64u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x42u8, 0x40u8,
+        0x59u8,
+        0x00u8, 0x1Cu8, 0x4Bu8, 0x2Au8,
+    ]
+    assert wire_c.len() == LEN_ORDER_EXECUTED_WITH_PRICE
+    let msg_c: ItchMessage = parse_message(wire_c)?
+    assert msg_c == ItchMessage.OrderExecutedWithPrice(OrderExecutedWithPrice {
+        header: ItchHeader { stock_locate: 42u16, tracking_number: 7u16, timestamp_ns: 0x1234_5678 },
+        order_ref: 65_537,
+        executed_shares: 100u32,
+        match_number: 1_000_000,
+        printable: true,
+        execution_price4: 1_854_250u32,
+    })
+    assert encode_message(msg_c)? == wire_c
+
+    let wire_c_n: Vec<u8> = wire_c.clone()
+    wire_c_n[31] = 'N'
+    let msg_c_n: ItchMessage = parse_message(wire_c_n)?
+    assert msg_c_n == ItchMessage.OrderExecutedWithPrice(OrderExecutedWithPrice {
+        header: ItchHeader { stock_locate: 42u16, tracking_number: 7u16, timestamp_ns: 0x1234_5678 },
+        order_ref: 65_537,
+        executed_shares: 100u32,
+        match_number: 1_000_000,
+        printable: false,
+        execution_price4: 1_854_250u32,
+    })
+    assert encode_message(msg_c_n)? == wire_c_n
+}
+
+test "golden byte-exact ITCH 5.0 vectors: X, D, U, P, Q, B, I" {
+    // X — Order Cancel (23 bytes)
+    let wire_x: Vec<u8> = [
+        0x58u8, 0x00u8, 0x09u8, 0x00u8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x42u8, 0x3Fu8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x07u8, 0x5Bu8, 0xCDu8, 0x15u8,
+        0x00u8, 0x00u8, 0x00u8, 0xC8u8,
+    ]
+    assert wire_x.len() == LEN_ORDER_CANCEL
+    let msg_x: ItchMessage = parse_message(wire_x)?
+    assert msg_x == ItchMessage.OrderCancel(OrderCancel {
+        header: ItchHeader { stock_locate: 9u16, tracking_number: 10u16, timestamp_ns: 999_999 },
+        order_ref: 123_456_789,
+        canceled_shares: 200u32,
+    })
+    assert encode_message(msg_x)? == wire_x
+
+    // D — Order Delete (19 bytes)
+    let wire_d: Vec<u8> = [
+        0x44u8, 0x00u8, 0x09u8, 0x00u8, 0x0Bu8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x42u8, 0x40u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x07u8, 0x5Bu8, 0xCDu8, 0x15u8,
+    ]
+    assert wire_d.len() == LEN_ORDER_DELETE
+    let msg_d: ItchMessage = parse_message(wire_d)?
+    assert msg_d == ItchMessage.OrderDelete(OrderDelete {
+        header: ItchHeader { stock_locate: 9u16, tracking_number: 11u16, timestamp_ns: 1_000_000 },
+        order_ref: 123_456_789,
+    })
+    assert encode_message(msg_d)? == wire_d
+
+    // U — Order Replace (35 bytes)
+    let wire_u: Vec<u8> = [
+        0x55u8, 0x00u8, 0x09u8, 0x00u8, 0x0Cu8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x42u8, 0x41u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xB2u8, 0x76u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x16u8, 0x84u8,
+        0x00u8, 0x00u8, 0x02u8, 0xEEu8,
+        0x00u8, 0x26u8, 0x25u8, 0xA0u8,
+    ]
+    assert wire_u.len() == LEN_ORDER_REPLACE
+    let msg_u: ItchMessage = parse_message(wire_u)?
+    assert msg_u == ItchMessage.OrderReplace(OrderReplace {
+        header: ItchHeader { stock_locate: 9u16, tracking_number: 12u16, timestamp_ns: 1_000_001 },
+        orig_order_ref: 111_222,
+        new_order_ref: 333_444,
+        shares: 750u32,
+        price4: 2_500_000u32,
+    })
+    assert encode_message(msg_u)? == wire_u
+
+    // P — Non-Cross Trade (44 bytes)
+    let wire_p: Vec<u8> = [
+        0x50u8, 0x00u8, 0x37u8, 0x00u8, 0x0Du8,
+        0x1Fu8, 0x1Au8, 0xCEu8, 0xD9u8, 0xF0u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x96u8, 0xB4u8, 0x3Fu8,
+        0x42u8,
+        0x00u8, 0x00u8, 0x01u8, 0x2Cu8,
+        0x4Du8, 0x53u8, 0x46u8, 0x54u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x00u8, 0x3Eu8, 0xF1u8, 0x48u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x4Cu8, 0x56u8, 0x38u8,
+    ]
+    assert wire_p.len() == LEN_TRADE_NON_CROSS
+    let msg_p: ItchMessage = parse_message(wire_p)?
+    assert msg_p == ItchMessage.TradeNonCross(TradeNonCross {
+        header: ItchHeader {
+            stock_locate: 55u16,
+            tracking_number: 13u16,
+            timestamp_ns: 34_200_000_000_000,
+        },
+        order_ref: 9_876_543,
+        side: Side.Buy,
+        shares: 300u32,
+        stock: "MSFT",
+        price4: 4_125_000u32,
+        match_number: 88_888_888,
+    })
+    assert encode_message(msg_p)? == wire_p
+
+    // Q — Cross Trade (40 bytes)
+    let wire_q: Vec<u8> = [
+        0x51u8, 0x00u8, 0x4Du8, 0x00u8, 0x0Eu8,
+        0x1Fu8, 0x1Au8, 0xCEu8, 0xD9u8, 0xF1u8, 0xF4u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x2Au8, 0x05u8, 0xF2u8, 0x00u8,
+        0x53u8, 0x50u8, 0x59u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x00u8, 0x5Au8, 0x0Bu8, 0xC2u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0xF5u8, 0xE0u8, 0xFFu8,
+        0x4Fu8,
+    ]
+    assert wire_q.len() == LEN_TRADE_CROSS
+    let msg_q: ItchMessage = parse_message(wire_q)?
+    assert msg_q == ItchMessage.TradeCross(TradeCross {
+        header: ItchHeader {
+            stock_locate: 77u16,
+            tracking_number: 14u16,
+            timestamp_ns: 34_200_000_000_500,
+        },
+        shares: 5_000_000_000,
+        stock: "SPY",
+        cross_price4: 5_901_250u32,
+        match_number: 99_999_999,
+        cross_type: CrossType.Opening,
+    })
+    assert encode_message(msg_q)? == wire_q
+
+    // B — Broken Trade (19 bytes)
+    let wire_b: Vec<u8> = [
+        0x42u8, 0x00u8, 0x4Du8, 0x00u8, 0x0Fu8,
+        0x1Fu8, 0x1Au8, 0xCEu8, 0xD9u8, 0xF3u8, 0xE8u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0xF5u8, 0xE0u8, 0xFFu8,
+    ]
+    assert wire_b.len() == LEN_BROKEN_TRADE
+    let msg_b: ItchMessage = parse_message(wire_b)?
+    assert msg_b == ItchMessage.BrokenTrade(BrokenTrade {
+        header: ItchHeader {
+            stock_locate: 77u16,
+            tracking_number: 15u16,
+            timestamp_ns: 34_200_000_001_000,
+        },
+        match_number: 99_999_999,
+    })
+    assert encode_message(msg_b)? == wire_b
+
+    // I — NOII (50 bytes)
+    let wire_i: Vec<u8> = [
+        0x49u8, 0x00u8, 0x58u8, 0x00u8, 0x10u8,
+        0x33u8, 0xD7u8, 0x58u8, 0xC0u8, 0x90u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xD4u8, 0xC0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xAFu8, 0xC8u8,
+        0x42u8,
+        0x51u8, 0x51u8, 0x51u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+        0x00u8, 0x4Du8, 0xD1u8, 0xE0u8,
+        0x00u8, 0x4Du8, 0xDBu8, 0xA4u8,
+        0x00u8, 0x4Du8, 0xD5u8, 0xC8u8,
+        0x43u8,
+        0x4Cu8,
+    ]
+    assert wire_i.len() == LEN_NOII
+    let msg_i: ItchMessage = parse_message(wire_i)?
+    assert msg_i == ItchMessage.Noii(Noii {
+        header: ItchHeader {
+            stock_locate: 88u16,
+            tracking_number: 16u16,
+            timestamp_ns: 57_000_000_000_000,
+        },
+        paired_shares: 120_000,
+        imbalance_shares: 45_000,
+        imbalance_direction: ImbalanceDirection.Buy,
+        stock: "QQQ",
+        far_price4: 5_100_000u32,
+        near_price4: 5_102_500u32,
+        current_ref_price4: 5_101_000u32,
+        cross_type: CrossType.Closing,
+        price_variation_indicator: 'L',
+    })
+    assert encode_message(msg_i)? == wire_i
+}
+
+// =============================================================================
+// 2. Price4 Formatting, Timestamp 48-bit Bounds & All Enum Discriminators
+// =============================================================================
+
+test "Price4 formatting, 48-bit timestamp bounds, and all enum discriminators" {
+    // Exact integer Price4 formatting (zero floats)
+    assert format_price4(0u32) == "0.0000"
+    assert format_price4(1u32) == "0.0001"
+    assert format_price4(9_999u32) == "0.9999"
+    assert format_price4(10_000u32) == "1.0000"
+    assert format_price4(1_854_250u32) == "185.4250"
+    assert format_price4(4_294_967_295u32) == "429496.7295"
+
+    // Exact 48-bit timestamp bounds: 0 and 0xFFFF_FFFF_FFFF accepted; 0x1_0000_0000_0000 rejected
+    let ts_zero: ItchMessage = ItchMessage.OrderDelete(OrderDelete {
+        header: sample_header(1u16, 1u16, 0),
+        order_ref: 1,
+    })
+    assert parse_message(encode_message(ts_zero)?)? == ts_zero
+
+    let ts_max: ItchMessage = ItchMessage.OrderDelete(OrderDelete {
+        header: sample_header(1u16, 1u16, MAX_TIMESTAMP_NS),
+        order_ref: 2,
+    })
+    let w_max: Vec<u8> = encode_message(ts_max)?
+    assert w_max[5] == 0xFFu8 && w_max[10] == 0xFFu8
+    assert parse_message(w_max)? == ts_max
+
+    let ts_over: ItchMessage = ItchMessage.OrderDelete(OrderDelete {
+        header: sample_header(1u16, 1u16, MAX_TIMESTAMP_NS + 1),
+        order_ref: 3,
+    })
+    assert (try encode_message(ts_over)) == .Err(Error.TimestampOverflow)
+
+    let ts_u64max: ItchMessage = ItchMessage.OrderDelete(OrderDelete {
+        header: sample_header(1u16, 1u16, std.u64.MAX),
+        order_ref: 4,
+    })
+    assert (try encode_message(ts_u64max)) == .Err(Error.TimestampOverflow)
+
+    // EventCode: all 6 valid bytes + invalid bytes
+    let evs: Vec<(u8, EventCode)> = [
+        ('O', EventCode.StartOfMessages),
+        ('S', EventCode.StartOfSystemHours),
+        ('Q', EventCode.StartOfMarketHours),
+        ('M', EventCode.EndOfMarketHours),
+        ('E', EventCode.EndOfSystemHours),
+        ('C', EventCode.EndOfMessages),
+    ]
+    for (b, ev) in evs {
+        assert EventCode.from_byte(b)? == ev
+        assert ev.to_byte() == b
+    }
+    assert (try EventCode.from_byte('Z')) == .Err(Error.InvalidEventCode)
+    assert (try EventCode.from_byte(0u8)) == .Err(Error.InvalidEventCode)
+
+    // TradingState: all 4 valid bytes + invalid
+    let tss: Vec<(u8, TradingState)> = [
+        ('H', TradingState.Halted),
+        ('P', TradingState.Paused),
+        ('Q', TradingState.QuotationOnly),
+        ('T', TradingState.Trading),
+    ]
+    for (b, ts) in tss {
+        assert TradingState.from_byte(b)? == ts
+        assert ts.to_byte() == b
+    }
+    assert (try TradingState.from_byte('X')) == .Err(Error.InvalidTradingState)
+
+    // Side: B/S + invalid
+    assert Side.from_byte('B')? == Side.Buy && Side.Buy.to_byte() == 'B'
+    assert Side.from_byte('S')? == Side.Sell && Side.Sell.to_byte() == 'S'
+    assert (try Side.from_byte('A')) == .Err(Error.InvalidSide)
+
+    // CrossType: O/C/H/I + invalid
+    let cts: Vec<(u8, CrossType)> = [
+        ('O', CrossType.Opening),
+        ('C', CrossType.Closing),
+        ('H', CrossType.HaltIpo),
+        ('I', CrossType.Intraday),
+    ]
+    for (b, ct) in cts {
+        assert CrossType.from_byte(b)? == ct
+        assert ct.to_byte() == b
+    }
+    assert (try CrossType.from_byte('A')) == .Err(Error.InvalidCrossType)
+
+    // ImbalanceDirection: B/S/N/O + invalid
+    let dirs: Vec<(u8, ImbalanceDirection)> = [
+        ('B', ImbalanceDirection.Buy),
+        ('S', ImbalanceDirection.Sell),
+        ('N', ImbalanceDirection.NoImbalance),
+        ('O', ImbalanceDirection.InsufficientOrders),
+    ]
+    for (b, dir) in dirs {
+        assert ImbalanceDirection.from_byte(b)? == dir
+        assert dir.to_byte() == b
+    }
+    assert (try ImbalanceDirection.from_byte('X')) == .Err(Error.InvalidImbalanceDirection)
+}
+
+// =============================================================================
+// 3. Strict Validation: Length, Unknown Types, Enums, ASCII, No Silent Truncation
+// =============================================================================
+
+test "strict parse and encode rejections: length, unknown type, bad enum, ASCII, overlong fields" {
+    // Empty and unknown message types
+    let empty: Vec<u8> = []
+    assert (try parse_message(empty)) == .Err(Error.InvalidLength)
+    assert (try parse_message([0x00u8])) == .Err(Error.UnknownMessageType)
+    assert (try parse_message(['Z'])) == .Err(Error.UnknownMessageType)
+    assert (try parse_message(['a'])) == .Err(Error.UnknownMessageType)
+    assert (try expected_message_len('?')) == .Err(Error.UnknownMessageType)
+
+    // Every one of the 14 message types: exact length succeeds, len-1 and len+1 fail with InvalidLength
+    let all14: Vec<ItchMessage> = make_all_14_messages()
+    for i in 0..all14.len() {
+        let w: Vec<u8> = encode_message(all14[i])?
+        assert w.len() == message_wire_len(all14[i])
+        assert expected_message_len(w[0])? == w.len()
+        assert parse_message(w)? == all14[i]
+
+        // Truncated by 1 byte
+        assert (try parse_message(w[0..(w.len() - 1)])) == .Err(Error.InvalidLength)
+
+        // Trailing garbage byte
+        let extra: Vec<u8> = w.clone()
+        extra.push(0x00u8)
+        assert (try parse_message(extra)) == .Err(Error.InvalidLength)
+    }
+
+    // Invalid enum discriminator bytes inside real-length frames
+    let w_s: Vec<u8> = encode_message(all14[0])?
+    w_s[11] = 'Z'
+    assert (try parse_message(w_s)) == .Err(Error.InvalidEventCode)
+
+    let w_h: Vec<u8> = encode_message(all14[2])?
+    w_h[19] = 'Z'
+    assert (try parse_message(w_h)) == .Err(Error.InvalidTradingState)
+
+    let w_a: Vec<u8> = encode_message(all14[3])?
+    w_a[19] = 'Z'
+    assert (try parse_message(w_a)) == .Err(Error.InvalidSide)
+
+    let w_c: Vec<u8> = encode_message(all14[6])?
+    w_c[31] = 'X'
+    assert (try parse_message(w_c)) == .Err(Error.InvalidPrintable)
+
+    let w_q: Vec<u8> = encode_message(all14[11])?
+    w_q[39] = 'Z'
+    assert (try parse_message(w_q)) == .Err(Error.InvalidCrossType)
+
+    let w_i: Vec<u8> = encode_message(all14[13])?
+    w_i[27] = 'Z'
+    assert (try parse_message(w_i)) == .Err(Error.InvalidImbalanceDirection)
+    let w_i2: Vec<u8> = encode_message(all14[13])?
+    w_i2[48] = 'Z'
+    assert (try parse_message(w_i2)) == .Err(Error.InvalidCrossType)
+
+    // Printable ASCII boundary checks on parse & encode: 0x1F rejected, 0x20 & 0x7E accepted, 0x7F & 0x80 rejected
+    let w_a_ok: Vec<u8> = encode_message(ItchMessage.AddOrder(AddOrder {
+        header: sample_header(1u16, 1u16, 1),
+        order_ref: 1,
+        side: Side.Buy,
+        shares: 10u32,
+        stock: "~ABCDEF~",
+        price4: 10_000u32,
+    }))?
+    assert parse_message(w_a_ok)? == ItchMessage.AddOrder(AddOrder {
+        header: sample_header(1u16, 1u16, 1),
+        order_ref: 1,
+        side: Side.Buy,
+        shares: 10u32,
+        stock: "~ABCDEF~",
+        price4: 10_000u32,
+    })
+
+    // Reject 0x1F and 0x7F in fixed ASCII field on parse
+    let w_bad_lo: Vec<u8> = w_a_ok.clone()
+    w_bad_lo[24] = 0x1Fu8
+    assert (try parse_message(w_bad_lo)) == .Err(Error.InvalidAscii)
+
+    let w_bad_hi: Vec<u8> = w_a_ok.clone()
+    w_bad_hi[24] = 0x7Fu8
+    assert (try parse_message(w_bad_hi)) == .Err(Error.InvalidAscii)
+
+    let w_bad_utf: Vec<u8> = w_a_ok.clone()
+    w_bad_utf[25] = 0x80u8
+    assert (try parse_message(w_bad_utf)) == .Err(Error.InvalidAscii)
+
+    // Reject 0x1F and 0x7F on 1-byte Alpha fields (H.reserved, I.price_variation_indicator, R fields)
+    let h_lo: ItchMessage = ItchMessage.StockTradingAction(StockTradingAction {
+        header: sample_header(1u16, 1u16, 1),
+        stock: "AAPL",
+        trading_state: TradingState.Trading,
+        reserved: 0x1Fu8,
+        reason: "LULD",
+    })
+    assert (try encode_message(h_lo)) == .Err(Error.InvalidAscii)
+
+    let h_hi: ItchMessage = ItchMessage.StockTradingAction(StockTradingAction {
+        header: sample_header(1u16, 1u16, 1),
+        stock: "AAPL",
+        trading_state: TradingState.Trading,
+        reserved: 0x7Fu8,
+        reason: "LULD",
+    })
+    assert (try encode_message(h_hi)) == .Err(Error.InvalidAscii)
+
+    let h_tilde: ItchMessage = ItchMessage.StockTradingAction(StockTradingAction {
+        header: sample_header(1u16, 1u16, 1),
+        stock: "AAPL",
+        trading_state: TradingState.Trading,
+        reserved: 0x7Eu8,
+        reason: "~~~~",
+    })
+    assert parse_message(encode_message(h_tilde)?)? == h_tilde
+
+    let w_h_bad_res: Vec<u8> = encode_message(all14[2])?
+    w_h_bad_res[20] = 0x00u8
+    assert (try parse_message(w_h_bad_res)) == .Err(Error.InvalidAscii)
+
+    let w_h_bad_res2: Vec<u8> = encode_message(all14[2])?
+    w_h_bad_res2[20] = 0x7Fu8
+    assert (try parse_message(w_h_bad_res2)) == .Err(Error.InvalidAscii)
+
+    // Reject non-printable ASCII on encode inside stock/attribution/reason
+    let bad_stock_ctl: ItchMessage = ItchMessage.AddOrder(AddOrder {
+        header: sample_header(1u16, 1u16, 1),
+        order_ref: 1,
+        side: Side.Buy,
+        shares: 10u32,
+        stock: "AA\nPL",
+        price4: 10_000u32,
+    })
+    assert (try encode_message(bad_stock_ctl)) == .Err(Error.InvalidAscii)
+
+    // Zero silent truncation on encode: exact max width succeeds, width + 1 fails!
+    let stock_9: ItchMessage = ItchMessage.AddOrder(AddOrder {
+        header: sample_header(1u16, 1u16, 1),
+        order_ref: 1,
+        side: Side.Buy,
+        shares: 10u32,
+        stock: "123456789",
+        price4: 10_000u32,
+    })
+    assert (try encode_message(stock_9)) == .Err(Error.InvalidAscii)
+
+    let mpid_5: ItchMessage = ItchMessage.AddOrderMpid(AddOrderMpid {
+        header: sample_header(1u16, 1u16, 1),
+        order_ref: 1,
+        side: Side.Buy,
+        shares: 10u32,
+        stock: "AAPL",
+        price4: 10_000u32,
+        attribution: "NSDQX",
+    })
+    assert (try encode_message(mpid_5)) == .Err(Error.InvalidAscii)
+
+    let reason_5: ItchMessage = ItchMessage.StockTradingAction(StockTradingAction {
+        header: sample_header(1u16, 1u16, 1),
+        stock: "AAPL",
+        trading_state: TradingState.Halted,
+        reserved: ' ',
+        reason: "LULD1",
+    })
+    assert (try encode_message(reason_5)) == .Err(Error.InvalidAscii)
+
+    let subtype_3: ItchMessage = ItchMessage.StockDirectory(StockDirectory {
+        header: sample_header(1u16, 1u16, 1),
+        stock: "AAPL",
+        market_category: 'Q',
+        financial_status: 'N',
+        round_lot_size: 100u32,
+        round_lots_only: 'N',
+        issue_classification: 'C',
+        issue_subtype: "ZZZ",
+        authenticity: 'P',
+        short_sale_threshold: 'N',
+        ipo_flag: ' ',
+        luld_ref_price_tier: '1',
+        etp_flag: 'N',
+        etp_leverage_factor: 0u32,
+        inverse_indicator: 'N',
+    })
+    assert (try encode_message(subtype_3)) == .Err(Error.InvalidAscii)
+}
+
+// =============================================================================
+// 4. MoldUDP64 Framing & Historical Length-Prefixed ITCH Stream Tests
+// =============================================================================
+
+test "MoldUDP64 heartbeat, end-of-session, multi-message roundtrip, and strict rejections" {
+    // Heartbeat (message_count = 0, exact 20 bytes)
+    let empty_msgs: Vec<ItchMessage> = []
+    let hb_wire: Vec<u8> = encode_moldudp64_packet("SESSION001", 42, empty_msgs)?
+    assert hb_wire.len() == MOLDUDP64_HEADER_LEN
+    assert hb_wire[18] == 0x00u8 && hb_wire[19] == 0x00u8
+    let hb_pkt: MoldUdp64Packet = parse_moldudp64_packet(hb_wire)?
+    assert hb_pkt.session == "SESSION001"
+    assert hb_pkt.sequence_number == 42
+    assert !hb_pkt.is_end_of_session
+    assert hb_pkt.messages.len() == 0
+    assert encode_moldudp64(hb_pkt)? == hb_wire
+
+    // Trailing byte on heartbeat rejected
+    let hb_extra: Vec<u8> = hb_wire.clone()
+    hb_extra.push(0x00u8)
+    assert (try parse_moldudp64_packet(hb_extra)) == .Err(Error.InvalidLength)
+
+    // End of Session (message_count = 0xFFFF, exact 20 bytes)
+    let eos_wire: Vec<u8> = encode_moldudp64_end_of_session("SESS1", 999)?
+    assert eos_wire.len() == MOLDUDP64_HEADER_LEN
+    assert eos_wire[18] == 0xFFu8 && eos_wire[19] == 0xFFu8
+    let eos_pkt: MoldUdp64Packet = parse_moldudp64_packet(eos_wire)?
+    assert eos_pkt.session == "SESS1"
+    assert eos_pkt.sequence_number == 999
+    assert eos_pkt.is_end_of_session
+    assert eos_pkt.messages.len() == 0
+    assert encode_moldudp64(eos_pkt)? == eos_wire
+
+    // Trailing byte on End-of-Session rejected
+    let eos_extra: Vec<u8> = eos_wire.clone()
+    eos_extra.push(0x00u8)
+    assert (try parse_moldudp64_packet(eos_extra)) == .Err(Error.InvalidLength)
+
+    // Encoding End-of-Session with non-empty messages rejected
+    let all14: Vec<ItchMessage> = make_all_14_messages()
+    let bad_eos: MoldUdp64Packet = MoldUdp64Packet {
+        session: "SESS1",
+        sequence_number: 1,
+        is_end_of_session: true,
+        messages: all14.clone(),
+    }
+    assert (try encode_moldudp64(bad_eos)) == .Err(Error.InvalidPacket)
+
+    // Multi-message MoldUDP64 packet carrying all 14 ITCH 5.0 message types
+    let pkt_wire: Vec<u8> = encode_moldudp64_packet("NSDQ-ITCH5", 10_001, all14)?
+    let pkt: MoldUdp64Packet = parse_moldudp64_packet(pkt_wire)?
+    assert pkt.session == "NSDQ-ITCH5"
+    assert pkt.sequence_number == 10_001
+    assert !pkt.is_end_of_session
+    assert pkt.messages == all14
+    assert encode_moldudp64(pkt)? == pkt_wire
+
+    // Truncated header (0..19 bytes) rejected
+    assert (try parse_moldudp64_packet([])) == .Err(Error.InvalidLength)
+    assert (try parse_moldudp64_packet(hb_wire[0..19])) == .Err(Error.InvalidLength)
+
+    // Session > 10 bytes rejected (no silent truncation)
+    assert (try encode_moldudp64_packet("SESSION0012", 1, empty_msgs)) == .Err(Error.InvalidAscii)
+
+    // Truncated block length prefix (1 byte after header with count=1)
+    let trunc_len: Vec<u8> = hb_wire.clone()
+    trunc_len[19] = 1u8
+    trunc_len.push(0x00u8)
+    assert (try parse_moldudp64_packet(trunc_len)) == .Err(Error.InvalidLength)
+
+    // Zero-length message block (exact 2 bytes remaining -> must fail with InvalidPacket, not InvalidLength)
+    let zero_blk: Vec<u8> = hb_wire.clone()
+    zero_blk[19] = 1u8
+    zero_blk.push(0x00u8)
+    zero_blk.push(0x00u8)
+    assert (try parse_moldudp64_packet(zero_blk)) == .Err(Error.InvalidPacket)
+
+    // Block payload shorter than declared length
+    let short_payload: Vec<u8> = pkt_wire[0..(pkt_wire.len() - 1)].to_vec()
+    assert (try parse_moldudp64_packet(short_payload)) == .Err(Error.InvalidLength)
+
+    // Trailing garbage after final message block
+    let garbage: Vec<u8> = pkt_wire.clone()
+    garbage.push(0xAAu8)
+    assert (try parse_moldudp64_packet(garbage)) == .Err(Error.InvalidLength)
+
+    // Exact MAX_MESSAGES_PER_PACKET (4096) accepted vs 4097 rejected on BOTH encode & parse
+    let tiny_msg: ItchMessage = ItchMessage.SystemEvent(SystemEvent {
+        header: sample_header(0u16, 1u16, 100),
+        event_code: EventCode.StartOfMessages,
+    })
+    let max_msgs: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(MAX_MESSAGES_PER_PACKET)
+    for _ in 0..MAX_MESSAGES_PER_PACKET {
+        max_msgs.push(tiny_msg.clone())
+    }
+    let w_4096: Vec<u8> = encode_moldudp64_packet("MAX4096", 1, max_msgs)?
+    let p_4096: MoldUdp64Packet = parse_moldudp64_packet(w_4096)?
+    assert p_4096.messages.len() == MAX_MESSAGES_PER_PACKET
+
+    // 4097 messages rejected on encode
+    max_msgs.push(tiny_msg)
+    assert (try encode_moldudp64_packet("MAX4097", 1, max_msgs)) == .Err(Error.TooManyMessages)
+
+    // 4097 declared in header rejected on parse (0x1001 = 4097)
+    let hdr_4097: Vec<u8> = hb_wire.clone()
+    hdr_4097[18] = 0x10u8
+    hdr_4097[19] = 0x01u8
+    assert (try parse_moldudp64_packet(hdr_4097)) == .Err(Error.TooManyMessages)
+}
+
+test "length-prefixed ITCH 5.0 binary stream roundtrip, bounds, and rejections" {
+    // Empty stream -> empty Vec
+    let empty_out: Vec<ItchMessage> = parse_itch_stream([])?
+    assert empty_out.len() == 0
+
+    // All 14 messages roundtrip
+    let all14: Vec<ItchMessage> = make_all_14_messages()
+    let stream: Vec<u8> = encode_itch_stream(all14)?
+    let decoded: Vec<ItchMessage> = parse_itch_stream(stream)?
+    assert decoded == all14
+
+    // Exact bounded limit: 14 allowed with max_messages = 14, rejected with max_messages = 13
+    assert parse_itch_stream_bounded(stream, 14)?.len() == 14
+    assert (try parse_itch_stream_bounded(stream, 13)) == .Err(Error.TooManyMessages)
+
+    // 1-byte truncated length prefix
+    assert (try parse_itch_stream([0x00u8])) == .Err(Error.InvalidLength)
+
+    // Zero-length framed record (exact 2 bytes -> InvalidPacket)
+    assert (try parse_itch_stream([0x00u8, 0x00u8])) == .Err(Error.InvalidPacket)
+
+    // Truncated payload (last byte dropped)
+    assert (try parse_itch_stream(stream[0..(stream.len() - 1)])) == .Err(Error.InvalidLength)
+
+    // Trailing 1-byte garbage after valid stream
+    let trail1: Vec<u8> = stream.clone()
+    trail1.push(0x00u8)
+    assert (try parse_itch_stream(trail1)) == .Err(Error.InvalidLength)
+}
+
+// =============================================================================
+// 5. Seeded Structure-Aware & Random Fuzz Test
+// =============================================================================
+
+priv fn pick_stock(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => "AAPL"
+        1 => "MSFT"
+        2 => "NVDA"
+        3 => "BRK.B"
+        _ => "GOOGL123"
+    }
+}
+
+priv fn pick_side(mut t: std.Tape) -> Side {
+    if t.pick(2) == 0 { Side.Buy } else { Side.Sell }
+}
+
+priv fn pick_cross(mut t: std.Tape) -> CrossType {
+    match t.pick(4) {
+        0 => CrossType.Opening
+        1 => CrossType.Closing
+        2 => CrossType.HaltIpo
+        _ => CrossType.Intraday
+    }
+}
+
+test "seeded fuzz: all 14 ITCH messages, MoldUDP64, streams, mutations, and random bytes never trap" (seed: u64, mut t: std.Tape) {
+    let batch: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(16)
+    for _ in 0..16 {
+        let h: ItchHeader = ItchHeader {
+            stock_locate: t.pick(65_536).to_u16(),
+            tracking_number: t.pick(65_536).to_u16(),
+            timestamp_ns: (t.pick(0x1_0000_0000) << 16) | t.pick(65_536),
+        }
+        let msg: ItchMessage = match t.pick(14) {
+            0 => ItchMessage.SystemEvent(SystemEvent {
+                header: h,
+                event_code: match t.pick(6) {
+                    0 => EventCode.StartOfMessages
+                    1 => EventCode.StartOfSystemHours
+                    2 => EventCode.StartOfMarketHours
+                    3 => EventCode.EndOfMarketHours
+                    4 => EventCode.EndOfSystemHours
+                    _ => EventCode.EndOfMessages
+                },
+            })
+            1 => ItchMessage.StockDirectory(StockDirectory {
+                header: h,
+                stock: pick_stock(mut t),
+                market_category: 'Q',
+                financial_status: 'N',
+                round_lot_size: (t.pick(1000) + 1).to_u32(),
+                round_lots_only: if t.pick(2) == 0 { 'Y' } else { 'N' },
+                issue_classification: 'C',
+                issue_subtype: if t.pick(2) == 0 { "Z" } else { "AI" },
+                authenticity: 'P',
+                short_sale_threshold: 'N',
+                ipo_flag: ' ',
+                luld_ref_price_tier: '1',
+                etp_flag: 'N',
+                etp_leverage_factor: t.pick(5).to_u32(),
+                inverse_indicator: 'N',
+            })
+            2 => ItchMessage.StockTradingAction(StockTradingAction {
+                header: h,
+                stock: pick_stock(mut t),
+                trading_state: match t.pick(4) {
+                    0 => TradingState.Halted
+                    1 => TradingState.Paused
+                    2 => TradingState.QuotationOnly
+                    _ => TradingState.Trading
+                },
+                reserved: ' ',
+                reason: if t.pick(2) == 0 { "LULD" } else { "" },
+            })
+            3 => ItchMessage.AddOrder(AddOrder {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+                side: pick_side(mut t),
+                shares: t.pick(1_000_000).to_u32(),
+                stock: pick_stock(mut t),
+                price4: t.pick(100_000_000).to_u32(),
+            })
+            4 => ItchMessage.AddOrderMpid(AddOrderMpid {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+                side: pick_side(mut t),
+                shares: t.pick(1_000_000).to_u32(),
+                stock: pick_stock(mut t),
+                price4: t.pick(100_000_000).to_u32(),
+                attribution: if t.pick(2) == 0 { "NSDQ" } else { "GS" },
+            })
+            5 => ItchMessage.OrderExecuted(OrderExecuted {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+                executed_shares: t.pick(100_000).to_u32(),
+                match_number: t.pick(1_000_000_000),
+            })
+            6 => ItchMessage.OrderExecutedWithPrice(OrderExecutedWithPrice {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+                executed_shares: t.pick(100_000).to_u32(),
+                match_number: t.pick(1_000_000_000),
+                printable: t.pick(2) == 1,
+                execution_price4: t.pick(100_000_000).to_u32(),
+            })
+            7 => ItchMessage.OrderCancel(OrderCancel {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+                canceled_shares: t.pick(100_000).to_u32(),
+            })
+            8 => ItchMessage.OrderDelete(OrderDelete {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+            })
+            9 => ItchMessage.OrderReplace(OrderReplace {
+                header: h,
+                orig_order_ref: t.pick(1_000_000_000),
+                new_order_ref: t.pick(1_000_000_000),
+                shares: t.pick(100_000).to_u32(),
+                price4: t.pick(100_000_000).to_u32(),
+            })
+            10 => ItchMessage.TradeNonCross(TradeNonCross {
+                header: h,
+                order_ref: t.pick(1_000_000_000),
+                side: pick_side(mut t),
+                shares: t.pick(100_000).to_u32(),
+                stock: pick_stock(mut t),
+                price4: t.pick(100_000_000).to_u32(),
+                match_number: t.pick(1_000_000_000),
+            })
+            11 => ItchMessage.TradeCross(TradeCross {
+                header: h,
+                shares: t.pick(10_000_000_000),
+                stock: pick_stock(mut t),
+                cross_price4: t.pick(100_000_000).to_u32(),
+                match_number: t.pick(1_000_000_000),
+                cross_type: pick_cross(mut t),
+            })
+            12 => ItchMessage.BrokenTrade(BrokenTrade {
+                header: h,
+                match_number: t.pick(1_000_000_000),
+            })
+            _ => ItchMessage.Noii(Noii {
+                header: h,
+                paired_shares: t.pick(10_000_000),
+                imbalance_shares: t.pick(10_000_000),
+                imbalance_direction: match t.pick(4) {
+                    0 => ImbalanceDirection.Buy
+                    1 => ImbalanceDirection.Sell
+                    2 => ImbalanceDirection.NoImbalance
+                    _ => ImbalanceDirection.InsufficientOrders
+                },
+                stock: pick_stock(mut t),
+                far_price4: t.pick(100_000_000).to_u32(),
+                near_price4: t.pick(100_000_000).to_u32(),
+                current_ref_price4: t.pick(100_000_000).to_u32(),
+                cross_type: pick_cross(mut t),
+                price_variation_indicator: 'L',
+            })
+        }
+
+        // Exact encode -> parse roundtrip
+        let wire: Vec<u8> = encode_message(msg)?
+        assert wire.len() == message_wire_len(msg)
+        assert parse_message(wire)? == msg
+
+        // Prefix truncation must always fail cleanly
+        let cut: u64 = t.pick(wire.len())
+        assert (try parse_message(wire[0..cut])).is_err()
+
+        batch.push(msg)
+    }
+
+    // MoldUDP64 roundtrip & truncation
+    let seq: u64 = t.pick(1_000_000_000)
+    let pkt_wire: Vec<u8> = encode_moldudp64_packet("FUZZSESS01", seq, batch)?
+    let pkt: MoldUdp64Packet = parse_moldudp64_packet(pkt_wire)?
+    assert pkt.sequence_number == seq && pkt.messages == batch
+    let pkt_cut: u64 = t.pick(pkt_wire.len())
+    assert (try parse_moldudp64_packet(pkt_wire[0..pkt_cut])).is_err()
+
+    // Stream roundtrip & truncation
+    let stream_wire: Vec<u8> = encode_itch_stream(batch)?
+    assert parse_itch_stream(stream_wire)? == batch
+    if stream_wire.len() > 0 {
+        let s_cut: u64 = t.pick(stream_wire.len())
+        let _ = try parse_itch_stream(stream_wire[0..s_cut])
+    }
+
+    // Arbitrary random bytes must never trap
+    let rlen: u64 = t.pick(128)
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rlen)
+    for _ in 0..rlen {
+        rbuf.push_byte(t.pick(256).to_u8())
+    }
+    let _ = try parse_message(rbuf)
+    let _ = try parse_moldudp64_packet(rbuf)
+    let _ = try parse_itch_stream(rbuf)
+    assert seed < std.u64.MAX
+}

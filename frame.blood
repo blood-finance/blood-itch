@@ -1,0 +1,151 @@
+namespace blood_itch
+
+/// Parses a single MoldUDP64 downstream packet containing 0..=4096 length-prefixed ITCH 5.0
+/// messages, a heartbeat (`message_count == 0`), or an End-of-Session packet (`0xFFFF`).
+///
+/// Rejects truncated headers, unknown or invalid ITCH messages, length mismatches, zero-length
+/// message blocks, trailing garbage, and packets exceeding `MAX_MESSAGES_PER_PACKET` (`4096`).
+pub fn parse_moldudp64_packet(buf: [u8]) -> MoldUdp64Packet fails { Error } {
+    if buf.len() < MOLDUDP64_HEADER_LEN {
+        fail Error.InvalidLength
+    }
+    let session: str = read_fixed_ascii(buf, 0, 10)?
+    let sequence_number: u64 = read_u64_be(buf, 10)
+    let raw_count: u16 = read_u16_be(buf, 18)
+
+    if raw_count == MOLDUDP64_END_OF_SESSION {
+        if buf.len() != MOLDUDP64_HEADER_LEN {
+            fail Error.InvalidLength
+        }
+        return MoldUdp64Packet {
+            session,
+            sequence_number,
+            is_end_of_session: true,
+            messages: Vec.new<ItchMessage>(),
+        }
+    }
+
+    let count: u64 = raw_count.to_u64()
+    if count > MAX_MESSAGES_PER_PACKET {
+        fail Error.TooManyMessages
+    }
+
+    let messages: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(count)
+    let pos: u64 = MOLDUDP64_HEADER_LEN
+    for _ in 0..count {
+        if buf.len() - pos < 2 {
+            fail Error.InvalidLength
+        }
+        let msg_len: u64 = read_u16_be(buf, pos).to_u64()
+        pos += 2
+        if msg_len == 0 {
+            fail Error.InvalidPacket
+        }
+        if buf.len() - pos < msg_len {
+            fail Error.InvalidLength
+        }
+        let msg: ItchMessage = parse_message(buf[pos..(pos + msg_len)])?
+        messages.push(msg)
+        pos += msg_len
+    }
+
+    if pos != buf.len() {
+        fail Error.InvalidLength
+    }
+
+    MoldUdp64Packet {
+        session,
+        sequence_number,
+        is_end_of_session: false,
+        messages,
+    }
+}
+
+/// Encodes a MoldUDP64 downstream data or heartbeat packet (`0..=4096` messages).
+pub fn encode_moldudp64_packet(
+    session: str,
+    sequence_number: u64,
+    messages: [ItchMessage],
+) -> Vec<u8> fails { Error } {
+    let count: u64 = messages.len()
+    if count > MAX_MESSAGES_PER_PACKET {
+        fail Error.TooManyMessages
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MOLDUDP64_HEADER_LEN + count * 40)
+    write_fixed_ascii(mut out, session, 10)?
+    write_u64_be(mut out, sequence_number)
+    write_u16_be(mut out, count.to_u16())
+    for i in 0..count {
+        let msg: ItchMessage = messages[i]
+        write_u16_be(mut out, message_wire_len(msg).to_u16())
+        encode_message_into(msg, mut out)?
+    }
+    out.into_vec()
+}
+
+/// Encodes a MoldUDP64 End-of-Session packet (`message_count = 0xFFFF`, 20 bytes).
+pub fn encode_moldudp64_end_of_session(session: str, sequence_number: u64) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MOLDUDP64_HEADER_LEN)
+    write_fixed_ascii(mut out, session, 10)?
+    write_u64_be(mut out, sequence_number)
+    write_u16_be(mut out, MOLDUDP64_END_OF_SESSION)
+    out.into_vec()
+}
+
+/// Encodes any `MoldUdp64Packet` (heartbeat, data packet, or End-of-Session) canonically.
+///
+/// Rejects malformed End-of-Session packets that carry non-empty `messages`.
+pub fn encode_moldudp64(packet: MoldUdp64Packet) -> Vec<u8> fails { Error } {
+    if packet.is_end_of_session {
+        if packet.messages.len() != 0 {
+            fail Error.InvalidPacket
+        }
+        encode_moldudp64_end_of_session(packet.session, packet.sequence_number)?
+    } else {
+        encode_moldudp64_packet(packet.session, packet.sequence_number, packet.messages)?
+    }
+}
+
+/// Parses a 2-byte big-endian length-prefixed historical NASDAQ ITCH 5.0 binary feed stream
+/// with an explicit message-count bound.
+pub fn parse_itch_stream_bounded(buf: [u8], max_messages: u64) -> Vec<ItchMessage> fails { Error } {
+    let messages: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(buf.len() / 32)
+    let pos: u64 = 0
+    while pos < buf.len() {
+        if messages.len() >= max_messages {
+            fail Error.TooManyMessages
+        }
+        if buf.len() - pos < 2 {
+            fail Error.InvalidLength
+        }
+        let msg_len: u64 = read_u16_be(buf, pos).to_u64()
+        pos += 2
+        if msg_len == 0 {
+            fail Error.InvalidPacket
+        }
+        if buf.len() - pos < msg_len {
+            fail Error.InvalidLength
+        }
+        let msg: ItchMessage = parse_message(buf[pos..(pos + msg_len)])?
+        messages.push(msg)
+        pos += msg_len
+    }
+    messages
+}
+
+/// Parses a 2-byte big-endian length-prefixed historical NASDAQ ITCH 5.0 binary feed stream
+/// (bounded by `MAX_STREAM_MESSAGES`).
+pub fn parse_itch_stream(buf: [u8]) -> Vec<ItchMessage> fails { Error } {
+    parse_itch_stream_bounded(buf, MAX_STREAM_MESSAGES)?
+}
+
+/// Encodes a slice of ITCH 5.0 messages into a 2-byte big-endian length-prefixed binary stream.
+pub fn encode_itch_stream(messages: [ItchMessage]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(messages.len() * 40)
+    for i in 0..messages.len() {
+        let msg: ItchMessage = messages[i]
+        write_u16_be(mut out, message_wire_len(msg).to_u16())
+        encode_message_into(msg, mut out)?
+    }
+    out.into_vec()
+}

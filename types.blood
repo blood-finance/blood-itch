@@ -1,0 +1,407 @@
+namespace blood_itch
+
+/// Maximum valid 48-bit ITCH 5.0 nanosecond timestamp (`2^48 - 1 = 281_474_976_710_655`).
+pub const MAX_TIMESTAMP_NS: u64 = 0xFFFF_FFFF_FFFF
+
+/// Fixed-point price divisor for ITCH 5.0 `Price (4)` fields (`10^4`, 4 implied decimals).
+pub const PRICE4_SCALE: u32 = 10_000u32
+
+/// Fixed wire length of a MoldUDP64 downstream packet header in bytes.
+pub const MOLDUDP64_HEADER_LEN: u64 = 20
+
+/// MoldUDP64 `MessageCount` sentinel indicating End of Session (`0xFFFF`).
+pub const MOLDUDP64_END_OF_SESSION: u16 = 0xFFFFu16
+
+/// Hard upper bound on ITCH messages permitted inside a single MoldUDP64 packet.
+pub const MAX_MESSAGES_PER_PACKET: u64 = 4096
+
+/// Default upper bound on ITCH messages decoded from a length-prefixed binary stream.
+pub const MAX_STREAM_MESSAGES: u64 = 1_000_000
+
+/// Exact NASDAQ TotalView-ITCH 5.0 message wire lengths in bytes.
+pub const LEN_SYSTEM_EVENT: u64 = 12
+pub const LEN_STOCK_DIRECTORY: u64 = 39
+pub const LEN_STOCK_TRADING_ACTION: u64 = 25
+pub const LEN_ADD_ORDER: u64 = 36
+pub const LEN_ADD_ORDER_MPID: u64 = 40
+pub const LEN_ORDER_EXECUTED: u64 = 31
+pub const LEN_ORDER_EXECUTED_WITH_PRICE: u64 = 36
+pub const LEN_ORDER_CANCEL: u64 = 23
+pub const LEN_ORDER_DELETE: u64 = 19
+pub const LEN_ORDER_REPLACE: u64 = 35
+pub const LEN_TRADE_NON_CROSS: u64 = 44
+pub const LEN_TRADE_CROSS: u64 = 40
+pub const LEN_BROKEN_TRADE: u64 = 19
+pub const LEN_NOII: u64 = 50
+
+/// Recoverable ITCH 5.0 message, field, and MoldUDP64 / stream framing errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidLength
+    UnknownMessageType
+    TimestampOverflow
+    InvalidSide
+    InvalidEventCode
+    InvalidTradingState
+    InvalidPrintable
+    InvalidCrossType
+    InvalidImbalanceDirection
+    InvalidAscii
+    TooManyMessages
+    InvalidPacket
+}
+
+/// ITCH 5.0 System Event (`S`) event code.
+@derive(Copy, Eq, Hash, Show)
+pub enum EventCode {
+    StartOfMessages
+    StartOfSystemHours
+    StartOfMarketHours
+    EndOfMarketHours
+    EndOfSystemHours
+    EndOfMessages
+}
+
+/// Parses an ITCH 5.0 System Event discriminator byte.
+pub fn EventCode.from_byte(b: u8) -> EventCode fails { Error } {
+    match b {
+        'O' => EventCode.StartOfMessages
+        'S' => EventCode.StartOfSystemHours
+        'Q' => EventCode.StartOfMarketHours
+        'M' => EventCode.EndOfMarketHours
+        'E' => EventCode.EndOfSystemHours
+        'C' => EventCode.EndOfMessages
+        _ => fail Error.InvalidEventCode
+    }
+}
+
+/// Returns the wire ASCII byte for an `EventCode`.
+pub fn EventCode.to_byte(code: EventCode) -> u8 {
+    match code {
+        .StartOfMessages => 'O'
+        .StartOfSystemHours => 'S'
+        .StartOfMarketHours => 'Q'
+        .EndOfMarketHours => 'M'
+        .EndOfSystemHours => 'E'
+        .EndOfMessages => 'C'
+    }
+}
+
+/// ITCH 5.0 Stock Trading Action (`H`) trading state.
+@derive(Copy, Eq, Hash, Show)
+pub enum TradingState {
+    Halted
+    Paused
+    QuotationOnly
+    Trading
+}
+
+/// Parses an ITCH 5.0 `TradingState` discriminator byte.
+pub fn TradingState.from_byte(b: u8) -> TradingState fails { Error } {
+    match b {
+        'H' => TradingState.Halted
+        'P' => TradingState.Paused
+        'Q' => TradingState.QuotationOnly
+        'T' => TradingState.Trading
+        _ => fail Error.InvalidTradingState
+    }
+}
+
+/// Returns the wire ASCII byte for a `TradingState`.
+pub fn TradingState.to_byte(state: TradingState) -> u8 {
+    match state {
+        .Halted => 'H'
+        .Paused => 'P'
+        .QuotationOnly => 'Q'
+        .Trading => 'T'
+    }
+}
+
+/// ITCH 5.0 Buy/Sell indicator (`'B'` / `'S'`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    Buy
+    Sell
+}
+
+/// Parses an ITCH 5.0 Buy/Sell indicator byte (`'B'` or `'S'`).
+pub fn Side.from_byte(b: u8) -> Side fails { Error } {
+    match b {
+        'B' => Side.Buy
+        'S' => Side.Sell
+        _ => fail Error.InvalidSide
+    }
+}
+
+/// Returns the wire ASCII byte for a `Side`.
+pub fn Side.to_byte(side: Side) -> u8 {
+    match side {
+        .Buy => 'B'
+        .Sell => 'S'
+    }
+}
+
+/// ITCH 5.0 Cross Type (`Q` Cross Trade and `I` NOII).
+@derive(Copy, Eq, Hash, Show)
+pub enum CrossType {
+    Opening
+    Closing
+    HaltIpo
+    Intraday
+}
+
+/// Parses an ITCH 5.0 `CrossType` discriminator byte (`'O'`, `'C'`, `'H'`, `'I'`).
+pub fn CrossType.from_byte(b: u8) -> CrossType fails { Error } {
+    match b {
+        'O' => CrossType.Opening
+        'C' => CrossType.Closing
+        'H' => CrossType.HaltIpo
+        'I' => CrossType.Intraday
+        _ => fail Error.InvalidCrossType
+    }
+}
+
+/// Returns the wire ASCII byte for a `CrossType`.
+pub fn CrossType.to_byte(ct: CrossType) -> u8 {
+    match ct {
+        .Opening => 'O'
+        .Closing => 'C'
+        .HaltIpo => 'H'
+        .Intraday => 'I'
+    }
+}
+
+/// ITCH 5.0 NOII (`I`) imbalance direction.
+@derive(Copy, Eq, Hash, Show)
+pub enum ImbalanceDirection {
+    Buy
+    Sell
+    NoImbalance
+    InsufficientOrders
+}
+
+/// Parses an ITCH 5.0 `ImbalanceDirection` discriminator byte (`'B'`, `'S'`, `'N'`, `'O'`).
+pub fn ImbalanceDirection.from_byte(b: u8) -> ImbalanceDirection fails { Error } {
+    match b {
+        'B' => ImbalanceDirection.Buy
+        'S' => ImbalanceDirection.Sell
+        'N' => ImbalanceDirection.NoImbalance
+        'O' => ImbalanceDirection.InsufficientOrders
+        _ => fail Error.InvalidImbalanceDirection
+    }
+}
+
+/// Returns the wire ASCII byte for an `ImbalanceDirection`.
+pub fn ImbalanceDirection.to_byte(dir: ImbalanceDirection) -> u8 {
+    match dir {
+        .Buy => 'B'
+        .Sell => 'S'
+        .NoImbalance => 'N'
+        .InsufficientOrders => 'O'
+    }
+}
+
+/// Common 10-byte ITCH 5.0 header fields following the 1-byte message type discriminator.
+///
+/// `timestamp_ns` is an unsigned 48-bit integer (`<= MAX_TIMESTAMP_NS`) representing
+/// nanoseconds since midnight.
+@derive(Copy, Eq, Hash, Show)
+pub struct ItchHeader {
+    pub stock_locate: u16
+    pub tracking_number: u16
+    pub timestamp_ns: u64
+}
+
+/// ITCH 5.0 System Event message (`S`, 12 bytes).
+@derive(Copy, Eq, Show)
+pub struct SystemEvent {
+    pub header: ItchHeader
+    pub event_code: EventCode
+}
+
+/// ITCH 5.0 Stock Directory message (`R`, 39 bytes).
+@derive(Eq, Show)
+pub struct StockDirectory {
+    pub header: ItchHeader
+    pub stock: str
+    pub market_category: u8
+    pub financial_status: u8
+    pub round_lot_size: u32
+    pub round_lots_only: u8
+    pub issue_classification: u8
+    pub issue_subtype: str
+    pub authenticity: u8
+    pub short_sale_threshold: u8
+    pub ipo_flag: u8
+    pub luld_ref_price_tier: u8
+    pub etp_flag: u8
+    pub etp_leverage_factor: u32
+    pub inverse_indicator: u8
+}
+
+/// ITCH 5.0 Stock Trading Action message (`H`, 25 bytes).
+@derive(Eq, Show)
+pub struct StockTradingAction {
+    pub header: ItchHeader
+    pub stock: str
+    pub trading_state: TradingState
+    pub reserved: u8
+    pub reason: str
+}
+
+/// ITCH 5.0 Add Order — No MPID Attribution (`A`, 36 bytes).
+@derive(Eq, Show)
+pub struct AddOrder {
+    pub header: ItchHeader
+    pub order_ref: u64
+    pub side: Side
+    pub shares: u32
+    pub stock: str
+    pub price4: u32
+}
+
+/// ITCH 5.0 Add Order — MPID Attribution (`F`, 40 bytes).
+@derive(Eq, Show)
+pub struct AddOrderMpid {
+    pub header: ItchHeader
+    pub order_ref: u64
+    pub side: Side
+    pub shares: u32
+    pub stock: str
+    pub price4: u32
+    pub attribution: str
+}
+
+/// ITCH 5.0 Order Executed message (`E`, 31 bytes).
+@derive(Copy, Eq, Show)
+pub struct OrderExecuted {
+    pub header: ItchHeader
+    pub order_ref: u64
+    pub executed_shares: u32
+    pub match_number: u64
+}
+
+/// ITCH 5.0 Order Executed With Price message (`C`, 36 bytes).
+@derive(Copy, Eq, Show)
+pub struct OrderExecutedWithPrice {
+    pub header: ItchHeader
+    pub order_ref: u64
+    pub executed_shares: u32
+    pub match_number: u64
+    pub printable: bool
+    pub execution_price4: u32
+}
+
+/// ITCH 5.0 Order Cancel message (`X`, 23 bytes).
+@derive(Copy, Eq, Show)
+pub struct OrderCancel {
+    pub header: ItchHeader
+    pub order_ref: u64
+    pub canceled_shares: u32
+}
+
+/// ITCH 5.0 Order Delete message (`D`, 19 bytes).
+@derive(Copy, Eq, Show)
+pub struct OrderDelete {
+    pub header: ItchHeader
+    pub order_ref: u64
+}
+
+/// ITCH 5.0 Order Replace message (`U`, 35 bytes).
+@derive(Copy, Eq, Show)
+pub struct OrderReplace {
+    pub header: ItchHeader
+    pub orig_order_ref: u64
+    pub new_order_ref: u64
+    pub shares: u32
+    pub price4: u32
+}
+
+/// ITCH 5.0 Non-Cross Trade message (`P`, 44 bytes).
+@derive(Eq, Show)
+pub struct TradeNonCross {
+    pub header: ItchHeader
+    pub order_ref: u64
+    pub side: Side
+    pub shares: u32
+    pub stock: str
+    pub price4: u32
+    pub match_number: u64
+}
+
+/// ITCH 5.0 Cross Trade message (`Q`, 40 bytes).
+@derive(Eq, Show)
+pub struct TradeCross {
+    pub header: ItchHeader
+    pub shares: u64
+    pub stock: str
+    pub cross_price4: u32
+    pub match_number: u64
+    pub cross_type: CrossType
+}
+
+/// ITCH 5.0 Broken Trade message (`B`, 19 bytes).
+@derive(Copy, Eq, Show)
+pub struct BrokenTrade {
+    pub header: ItchHeader
+    pub match_number: u64
+}
+
+/// ITCH 5.0 Net Order Imbalance Indicator — NOII (`I`, 50 bytes).
+@derive(Eq, Show)
+pub struct Noii {
+    pub header: ItchHeader
+    pub paired_shares: u64
+    pub imbalance_shares: u64
+    pub imbalance_direction: ImbalanceDirection
+    pub stock: str
+    pub far_price4: u32
+    pub near_price4: u32
+    pub current_ref_price4: u32
+    pub cross_type: CrossType
+    pub price_variation_indicator: u8
+}
+
+/// Typed NASDAQ TotalView-ITCH 5.0 message union covering all 14 core feed message types.
+@derive(Eq, Show)
+pub enum ItchMessage {
+    SystemEvent(SystemEvent)
+    StockDirectory(StockDirectory)
+    StockTradingAction(StockTradingAction)
+    AddOrder(AddOrder)
+    AddOrderMpid(AddOrderMpid)
+    OrderExecuted(OrderExecuted)
+    OrderExecutedWithPrice(OrderExecutedWithPrice)
+    OrderCancel(OrderCancel)
+    OrderDelete(OrderDelete)
+    OrderReplace(OrderReplace)
+    TradeNonCross(TradeNonCross)
+    TradeCross(TradeCross)
+    BrokenTrade(BrokenTrade)
+    Noii(Noii)
+}
+
+/// Decoded MoldUDP64 downstream packet containing a 10-byte ASCII session, 64-bit sequence
+/// number, end-of-session flag (`message_count == 0xFFFF`), and framed ITCH 5.0 messages.
+@derive(Eq, Show)
+pub struct MoldUdp64Packet {
+    pub session: str
+    pub sequence_number: u64
+    pub is_end_of_session: bool
+    pub messages: Vec<ItchMessage>
+}
+
+/// Formats a 4-decimal fixed-point integer `Price4` (`u32`) as an exact ASCII decimal string
+/// (e.g. `1_854_250u32` -> `"185.4250"`) using integer arithmetic only (zero floats).
+pub fn format_price4(price4: u32) -> str {
+    let whole: u64 = (price4 / PRICE4_SCALE).to_u64()
+    let frac: u64 = (price4 % PRICE4_SCALE).to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_byte((frac / 1000).to_u8() + '0')
+    out.push_byte(((frac / 100) % 10).to_u8() + '0')
+    out.push_byte(((frac / 10) % 10).to_u8() + '0')
+    out.push_byte((frac % 10).to_u8() + '0')
+    std.text.from_utf8_slice(out) ?? ""
+}

@@ -1,0 +1,135 @@
+namespace blood_itch
+
+priv fn bench_stock(idx: u64) -> str {
+    match idx {
+        0 => "AAPL"
+        1 => "MSFT"
+        2 => "NVDA"
+        _ => "AMZN"
+    }
+}
+
+priv fn bench_build_100_msgs() -> Vec<ItchMessage> {
+    let msgs: Vec<ItchMessage> = Vec.with_capacity<ItchMessage>(100)
+    for k in 0..20 {
+        let locate: u16 = ((k % 4) + 1).to_u16()
+        let stock: str = bench_stock(k % 4)
+        let ts_base: u64 = 34_200_000_000_000 + k * 1_000_000
+        let oid: u64 = 1_000_000 + k * 10
+        let px: u32 = 1_850_000u32 + (k * 250).to_u32()
+        let add_side: Side = if k % 2 == 0 { Side.Buy } else { Side.Sell }
+        let trade_side: Side = if k % 2 == 0 { Side.Sell } else { Side.Buy }
+
+        msgs.push(ItchMessage.AddOrder(AddOrder {
+            header: ItchHeader { stock_locate: locate, tracking_number: 1u16, timestamp_ns: ts_base },
+            order_ref: oid,
+            side: add_side,
+            shares: (100 + k * 10).to_u32(),
+            stock: stock.clone(),
+            price4: px,
+        }))
+        msgs.push(ItchMessage.OrderExecuted(OrderExecuted {
+            header: ItchHeader { stock_locate: locate, tracking_number: 2u16, timestamp_ns: ts_base + 100 },
+            order_ref: oid,
+            executed_shares: 50u32,
+            match_number: 5_000_000 + k,
+        }))
+        msgs.push(ItchMessage.OrderCancel(OrderCancel {
+            header: ItchHeader { stock_locate: locate, tracking_number: 3u16, timestamp_ns: ts_base + 200 },
+            order_ref: oid,
+            canceled_shares: 25u32,
+        }))
+        msgs.push(ItchMessage.OrderReplace(OrderReplace {
+            header: ItchHeader { stock_locate: locate, tracking_number: 4u16, timestamp_ns: ts_base + 300 },
+            orig_order_ref: oid,
+            new_order_ref: oid + 1,
+            shares: (200 + k * 5).to_u32(),
+            price4: px + 100u32,
+        }))
+        msgs.push(ItchMessage.TradeNonCross(TradeNonCross {
+            header: ItchHeader { stock_locate: locate, tracking_number: 5u16, timestamp_ns: ts_base + 400 },
+            order_ref: oid + 1,
+            side: trade_side,
+            shares: 75u32,
+            stock,
+            price4: px + 100u32,
+            match_number: 6_000_000 + k,
+        }))
+    }
+    msgs
+}
+
+priv fn checksum_messages(msgs: [ItchMessage]) -> u64 {
+    let acc: u64 = 0
+    for i in 0..msgs.len() {
+        let delta: u64 = match msgs[i] {
+            .AddOrder(m) => m.order_ref + m.shares.to_u64() + m.price4.to_u64() + m.header.timestamp_ns
+            .OrderExecuted(m) => m.order_ref + m.executed_shares.to_u64() + m.match_number
+            .OrderCancel(m) => m.order_ref + m.canceled_shares.to_u64()
+            .OrderReplace(m) => m.orig_order_ref + m.new_order_ref + m.shares.to_u64() + m.price4.to_u64()
+            .TradeNonCross(m) => m.order_ref + m.shares.to_u64() + m.price4.to_u64() + m.match_number
+            _ => 0
+        }
+        acc = acc.wrapping_add(delta)
+    }
+    acc
+}
+
+/// Verifies exact cross-language checksum parity on the 100-message mixed ITCH 5.0 benchmark stream.
+test "benchmark 100-message mixed ITCH 5.0 stream wire size and checksum parity" {
+    let msgs: Vec<ItchMessage> = bench_build_100_msgs()
+    assert msgs.len() == 100
+    let stream: Vec<u8> = encode_itch_stream(msgs)?
+    assert stream.len() == 3_580
+    let decoded: Vec<ItchMessage> = parse_itch_stream(stream)?
+    assert decoded == msgs
+    let cs: u64 = checksum_messages(decoded)
+    assert cs == 684_000_641_170_170
+}
+
+/// Benchmarks decoding a 100-message mixed NASDAQ ITCH 5.0 length-prefixed stream (3,580 bytes).
+pub fn bench_decode_itch_100_msgs(mut b: std.perf.Bencher) -> u64 {
+    let msgs: Vec<ItchMessage> = bench_build_100_msgs()
+    let stream: Vec<u8> = match try encode_itch_stream(msgs) {
+        .Ok(w) => w
+        .Err(_) => {
+            assert false
+            return 0
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match try parse_itch_stream(stream) {
+            .Ok(decoded) => {
+                acc = acc.wrapping_add(checksum_messages(decoded))
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks encoding and decoding a 100-message MoldUDP64 downstream packet (3,600 bytes).
+pub fn bench_roundtrip_moldudp64_packet(mut b: std.perf.Bencher) -> u64 {
+    let msgs: Vec<ItchMessage> = bench_build_100_msgs()
+    let acc: u64 = 0
+    while b.step() {
+        match try encode_moldudp64_packet("NSDQ-ITCH5", 100_001, msgs) {
+            .Ok(pkt_wire) => match try parse_moldudp64_packet(pkt_wire) {
+                .Ok(pkt) => {
+                    acc = acc.wrapping_add(pkt.sequence_number)
+                    acc = acc.wrapping_add(checksum_messages(pkt.messages))
+                }
+                .Err(_) => {
+                    assert false
+                }
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    acc.black_box()
+}
