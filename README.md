@@ -48,6 +48,25 @@ On a 100-message mixed ITCH 5.0 stream (`3,580 B`, Apple M4 Max `-O3`), `blood-i
 blood pkg add github:blood-finance/blood-itch@v0.1.0 --name blood_itch
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_itch"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-itch"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_itch
+```
+
 ## Quick Example
 
 ```blood
@@ -153,7 +172,7 @@ All 9 remaining NASDAQ TotalView-ITCH 5.0 auxiliary message types decode lossles
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
